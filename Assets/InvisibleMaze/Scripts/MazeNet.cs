@@ -10,7 +10,7 @@ namespace InvisibleMaze
 {
     /// <summary>
     /// 同じWi-Fi内の2台をUDPでつなぐ、ごく簡単な通信。
-    /// ・鬼（ホスト）は待つだけ。最初に届いたパケットの送り主を相手として覚える
+    /// ・鬼（ホスト）は、最初に届いたパケットの送り主を相手として覚える
     /// ・逃げる役は鬼のIPアドレスを指定して送る
     /// 毎回「今の状態を丸ごと」送るので、パケットが途中で消えても次で追いつく。
     /// ブロードキャストを使わないので、iPhoneでも特別な権限なしで動く（初回に「ローカルネットワーク」の許可が出る）。
@@ -19,7 +19,7 @@ namespace InvisibleMaze
     {
         public const int Port = 47777;
 
-        readonly UdpClient udp;
+        UdpClient udp;
         IPEndPoint peer;
         readonly bool learnPeer;
 
@@ -28,23 +28,65 @@ namespace InvisibleMaze
         public string PeerAddress => peer?.Address.ToString();
         public string Error { get; private set; }
 
+        // 診断用
+        public int SentCount { get; private set; }
+        public int SendFailCount { get; private set; }
+        public int ReceivedCount { get; private set; }
+        public string LastSendError { get; private set; }
+
         public MazeNet(bool isHost)
         {
             learnPeer = isHost;
+            Open();
+        }
+
+        /// <summary>
+        /// ソケットを開く。役を選び直したり、アプリが裏から戻ったりしたときに同じポートを
+        /// すぐ使い直せるよう、ReuseAddress を付けてから bind する。
+        /// </summary>
+        void Open()
+        {
+            Error = null;
             try
             {
-                udp = new UdpClient(Port);
+                udp = new UdpClient(AddressFamily.InterNetwork);
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, Port));
                 udp.Client.Blocking = false;
             }
             catch (Exception e)
             {
                 Error = "通信の準備に失敗しました: " + e.Message;
+                udp = null;
             }
+        }
+
+        /// <summary>アプリが裏から戻ったときなど、ソケットを作り直す（相手の指定は残す）</summary>
+        public void Reopen()
+        {
+            try { udp?.Close(); } catch (Exception) { }
+            udp = null;
+            Open();
+        }
+
+        /// <summary>入力されたIPアドレスを整える（全角数字・全角ピリオド・「。」・空白に対応）</summary>
+        public static string NormalizeIp(string s)
+        {
+            if (s == null) return "";
+            var sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                if (c >= '０' && c <= '９') sb.Append((char)('0' + (c - '０')));
+                else if (c == '．' || c == '。' || c == '、' || c == ',') sb.Append('.');
+                else if (char.IsWhiteSpace(c) || c == '　') continue;
+                else sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         public bool SetPeer(string ip)
         {
-            if (!IPAddress.TryParse(ip.Trim(), out var addr)) return false;
+            if (!IPAddress.TryParse(NormalizeIp(ip), out var addr) || addr.AddressFamily != AddressFamily.InterNetwork) return false;
             peer = new IPEndPoint(addr, Port);
             return true;
         }
@@ -58,10 +100,33 @@ namespace InvisibleMaze
 
         public void Send(string msg)
         {
-            if (udp == null || peer == null) return;
+            if (peer == null) return;
+            SendTo(peer, msg);
+        }
+
+        void SendTo(IPEndPoint to, string msg)
+        {
+            if (udp == null) return;
             var bytes = Encoding.UTF8.GetBytes(msg);
-            try { udp.Send(bytes, bytes.Length, peer); }
-            catch (Exception) { /* iPhoneでローカルネットワークの許可前などは失敗するが、次回また送る */ }
+            try { udp.Send(bytes, bytes.Length, to); SentCount++; }
+            catch (Exception e)
+            {
+                // iPhoneでローカルネットワークの許可前などは失敗するが、次回また送る
+                SendFailCount++;
+                LastSendError = e.Message;
+            }
+        }
+
+        /// <summary>
+        /// iPhoneの「ローカルネットワーク」許可画面を出すために、同じネットワーク内（ルーター）へ小さなデータを送る。
+        /// iPhoneはアプリが自分から送ったときに初めて許可を求めるので、待つだけの鬼にもこれが必要。
+        /// </summary>
+        public void PokeLocalNetwork(string localIp)
+        {
+            if (!IPAddress.TryParse(localIp, out var addr)) return;
+            var b = addr.GetAddressBytes();
+            b[3] = 1; // 多くのWi-Fiやテザリングでは .1 がルーター（つながらなくても許可画面は出る）
+            SendTo(new IPEndPoint(new IPAddress(b), Port), "IM2|hello");
         }
 
         /// <summary>届いているパケットを全部取り出す（毎フレーム呼ぶ）</summary>
@@ -75,21 +140,22 @@ namespace InvisibleMaze
                 {
                     IPEndPoint from = null;
                     var bytes = udp.Receive(ref from);
+                    var text = Encoding.UTF8.GetString(bytes);
+                    if (!text.StartsWith("IM2|") || text == "IM2|hello") continue;
                     if (learnPeer) peer = from;
                     LastReceiveTime = Time.realtimeSinceStartup;
-                    list.Add(Encoding.UTF8.GetString(bytes));
+                    ReceivedCount++;
+                    list.Add(text);
                 }
             }
             catch (Exception) { }
             return list;
         }
 
-        /// <summary>このスマホのWi-FiのIPアドレス（鬼の画面に表示する用）</summary>
-        public static string LocalIPv4()
+        /// <summary>このスマホのIPアドレスの候補（Wi-Fiらしいものを先頭に）。鬼の画面に表示する</summary>
+        public static List<string> LocalIPv4Candidates()
         {
-            // モバイル回線より Wi-Fi（iPhone: en0 / Android: wlan0、または家庭用のアドレス帯）を優先する
-            string best = null;
-            int bestScore = -1;
+            var found = new List<(string ip, int score)>();
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -103,19 +169,32 @@ namespace InvisibleMaze
                         var s = ua.Address.ToString();
                         if (s.StartsWith("127.") || s.StartsWith("169.254.")) continue;
                         int score = 0;
-                        if (ni.Name.StartsWith("en") || ni.Name.StartsWith("wlan") || ni.Name.StartsWith("ap")) score += 2;
-                        if (s.StartsWith("192.168.") || s.StartsWith("10.") || s.StartsWith("172.")) score += 1;
-                        if (score > bestScore) { bestScore = score; best = s; }
+                        // iPhone: en0=Wi-Fi, bridge100=テザリング元 / Android: wlan0, ap0, swlan0
+                        if (ni.Name.StartsWith("en") || ni.Name.StartsWith("wlan") || ni.Name.StartsWith("ap") ||
+                            ni.Name.StartsWith("swlan") || ni.Name.StartsWith("bridge")) score += 2;
+                        if (ni.Name.StartsWith("pdp_ip") || ni.Name.StartsWith("rmnet") || ni.Name.StartsWith("ccmni")) score -= 3; // モバイル回線
+                        if (s.StartsWith("192.168.") || s.StartsWith("172.20.10.")) score += 1;
+                        if (found.Exists(f => f.ip == s)) continue;
+                        found.Add((s, score));
                     }
                 }
             }
             catch (Exception) { }
-            return best ?? "（取得できません）";
+            found.Sort((a, b) => b.score.CompareTo(a.score));
+            return found.ConvertAll(f => f.ip);
+        }
+
+        /// <summary>いちばんWi-Fiらしいアドレス</summary>
+        public static string LocalIPv4()
+        {
+            var list = LocalIPv4Candidates();
+            return list.Count > 0 ? list[0] : "（取得できません）";
         }
 
         public void Dispose()
         {
-            udp?.Close();
+            try { udp?.Close(); } catch (Exception) { }
+            udp = null;
         }
     }
 }

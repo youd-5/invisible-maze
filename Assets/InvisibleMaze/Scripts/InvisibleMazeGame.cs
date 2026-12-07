@@ -75,6 +75,8 @@ namespace InvisibleMaze
         MazeNet net;
         string ipInput = "192.168.";
         string localIp = "";
+        List<string> localIpCandidates = new List<string>();
+        float nextPokeTime;
         float nextSendTime;
 
         // --- 共有される状態（鬼が決める） ---
@@ -163,6 +165,21 @@ namespace InvisibleMaze
         bool vuforiaStarted;
         int targetsCreated, targetsWanted;
         string diagError;
+
+        void RefreshLocalIp()
+        {
+            localIpCandidates = MazeNet.LocalIPv4Candidates();
+            localIp = localIpCandidates.Count > 0 ? localIpCandidates[0] : "（取得できません）";
+        }
+
+        /// <summary>アプリが裏から戻ったら、通信をつなぎ直す（iPhoneは裏に回ると通信が止まるため）</summary>
+        void OnApplicationPause(bool paused)
+        {
+            if (paused || net == null) return;
+            net.Reopen();
+            RefreshLocalIp();
+            nextPokeTime = 0f;
+        }
 
         void OnDestroy()
         {
@@ -254,7 +271,7 @@ namespace InvisibleMaze
         {
             role = r;
             net = new MazeNet(r == Role.Oni);
-            localIp = MazeNet.LocalIPv4();
+            RefreshLocalIp();
             if (IsHost)
             {
                 // 役を選び直したときに、相手が持っている古いラウンドの情報と混ざらないよう、番号は乱数から始める
@@ -500,6 +517,14 @@ namespace InvisibleMaze
             {
                 nextSendTime = Time.time + 0.1f;
                 SendState();
+            }
+
+            // つながるまでは2秒ごとにネットワークへ小さなデータを送る。
+            // iPhoneの「ローカルネットワーク」許可画面は、アプリが自分から送らないと出ないため（待つだけの鬼にも必要）
+            if (net != null && !net.Connected && Time.time >= nextPokeTime)
+            {
+                nextPokeTime = Time.time + 2f;
+                net.PokeLocalNetwork(localIp);
             }
         }
 
@@ -930,7 +955,10 @@ namespace InvisibleMaze
             {
                 Shadowed(new Rect(0, y, w, u * 5), $"このスマホのIP:  {localIp}", mid, Color.cyan);
                 Shadowed(new Rect(0, y + u * 5, w, u * 4), "逃げる役にこの番号を入力してもらう", small, Color.white);
-                y += u * 12;
+                if (localIpCandidates.Count > 1)
+                    Shadowed(new Rect(w * 0.05f, y + u * 8.5f, w * 0.9f, u * 4),
+                        "つながらないときは: " + string.Join("  ", localIpCandidates.Skip(1)), diagStyle, new Color(0.7f, 0.9f, 1f));
+                y += u * 13;
             }
             else if (net.PeerAddress == null)
             {
@@ -938,7 +966,8 @@ namespace InvisibleMaze
                 ipInput = GUI.TextField(new Rect(w * 0.1f, y + u * 6, w * 0.8f, u * 7), ipInput);
                 if (GUI.Button(new Rect(w * 0.3f, y + u * 15, w * 0.4f, u * 7), "接続", button))
                 {
-                    if (!net.SetPeer(ipInput)) ShowToast("IPアドレスの形がおかしいです");
+                    ipInput = MazeNet.NormalizeIp(ipInput); // 全角数字や「。」を直す
+                    if (!net.SetPeer(ipInput)) ShowToast("IPアドレスの形がおかしいです（例: 192.168.1.23）");
                 }
                 return;
             }
@@ -1032,6 +1061,11 @@ namespace InvisibleMaze
             var sb = new StringBuilder();
             sb.Append($"[診断] Vuforia初期化: {vuforiaInitResult} / 起動: {(vuforiaStarted ? "済" : "未")} / マーカー登録: {targetsCreated}/{targetsWanted}\n");
             sb.Append($"スタートマーカー: {start} / 迷路の種: {(mazeSeed != 0 ? "あり" : "なし")} / 迷路: {(mazeRoot != null ? "表示中" : "なし")}");
+            if (net != null)
+            {
+                sb.Append($"\n通信: 送信 {net.SentCount}（失敗 {net.SendFailCount}） / 受信 {net.ReceivedCount} / 自分のIP {localIp}");
+                if (!string.IsNullOrEmpty(net.LastSendError)) sb.Append($"\n送信エラー: {net.LastSendError}");
+            }
             if (!string.IsNullOrEmpty(diagError)) sb.Append($"\nエラー: {diagError}");
             Shadowed(new Rect(u * 1.5f, u * 67, w - u * 3f, u * 13), sb.ToString(), diagStyle, new Color(1f, 1f, 0.6f));
         }
