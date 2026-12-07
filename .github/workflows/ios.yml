@@ -50,8 +50,10 @@ jobs:
             echo "::error::Secret VUFORIA_LICENSE_KEY が設定されていません"
             exit 1
           fi
-          perl -pi -e 's/^(\s*ufoLicenseKey:).*$/$1 $ENV{VUFORIA_LICENSE_KEY}/' Assets/Resources/VuforiaConfiguration.asset
-          grep -c "ufoLicenseKey: ." Assets/Resources/VuforiaConfiguration.asset
+          # 正式なキー（Developer Portal で発行した Basic ライセンスなど）は「App License Key」= vuforiaLicenseKey に入れる。
+          # ufoLicenseKey は Vuforia が最初から入れているお試し用で、実行時に画像からマーカーを作る機能が使えない。
+          perl -pi -e 's/^(\s*vuforiaLicenseKey:).*$/$1 $ENV{VUFORIA_LICENSE_KEY}/' Assets/Resources/VuforiaConfiguration.asset
+          grep -c "vuforiaLicenseKey: ." Assets/Resources/VuforiaConfiguration.asset
 
       # Unity Hub 4 は headless install に非対応なので、公式インストーラー(pkg)で直接入れる。
       # /Applications/Unity/Hub/Editor/<version> に置いておくと、unity-builder はインストールを省略する。
