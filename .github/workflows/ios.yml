@@ -73,12 +73,23 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/ios.pkg" "$B/MacEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-${UNITY_VERSION}.pkg"
           sudo installer -pkg "$RUNNER_TEMP/ios.pkg" -target /
           rm "$RUNNER_TEMP/ios.pkg"
+          # インストール先はバージョンによって違うので、探してから所定の場所へ移す
           DEST="/Applications/Unity/Hub/Editor/${UNITY_VERSION}"
+          APP=$(find /Applications -maxdepth 5 -type d -name "Unity.app" -not -path "*Unity Hub.app*" | head -1)
+          IOS=$(find /Applications -maxdepth 8 -type d -name "iOSSupport" | head -1)
+          echo "found app: $APP"
+          echo "found iOS: $IOS"
+          test -n "$APP"
           sudo mkdir -p "$DEST"
-          sudo mv /Applications/Unity/Unity.app "$DEST/"
-          if [ -d /Applications/Unity/PlaybackEngines ]; then sudo mv /Applications/Unity/PlaybackEngines "$DEST/"; fi
+          if [ "$(dirname "$APP")" != "$DEST" ]; then sudo mv "$APP" "$DEST/"; fi
+          case "$IOS" in
+            "" ) echo "::warning::iOSSupport が見つかりません" ;;
+            "$APP"/*|"$DEST"/* ) echo "iOSSupport is already in place" ;;
+            * ) sudo mkdir -p "$DEST/PlaybackEngines"; sudo mv "$IOS" "$DEST/PlaybackEngines/" ;;
+          esac
           sudo chown -R "$(whoami)" /Applications/Unity
-          ls "$DEST" "$DEST/PlaybackEngines" || true
+          ls "$DEST"
+          find "$DEST" -maxdepth 4 -type d -name "iOSSupport"
           df -h /
 
       - uses: game-ci/unity-builder@v4
