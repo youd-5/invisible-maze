@@ -458,43 +458,77 @@ namespace InvisibleMaze
         // ================================================================
         // アイテムを使う
 
-        /// <summary>自分のいるマスから、スマホを向けている方向の壁（の場所）</summary>
-        bool GetFacingEdge(out MazeLayout.Edge edge)
+        // 操作：①アイテムのボタンをタップ → 画面中央に照準が出る → ②スマホを動かして狙い、画面をタップで実行
+        enum Aim { None, Hammer, Wall }
+        Aim aiming = Aim.None;
+        const float AimRange = 3.5f; // 照準が届く距離（m）
+
+        /// <summary>
+        /// 照準（画面の中央＝カメラの正面）の先にある、アイテムを使う場所を求める。
+        /// ハンマー：視線が最初に当たる壁。　壁：視線が当たる床の点に一番近いマスの境目。
+        /// 使えないときは false と、その理由を返す。
+        /// </summary>
+        bool GetAimTarget(Aim kind, out MazeLayout.Edge edge, out string reason)
         {
             edge = default;
-            if (layout == null || mazeRoot == null) return false;
-            var cell = layout.CellOf(PlayerLocalXZ());
-            var f = mazeRoot.InverseTransformDirection(cam.transform.forward);
-            var dir = Mathf.Abs(f.x) > Mathf.Abs(f.z)
-                ? (f.x > 0 ? Vector2Int.right : Vector2Int.left)
-                : (f.z > 0 ? Vector2Int.up : Vector2Int.down);
-            edge = layout.EdgeBetween(cell, dir);
-            return layout.IsValid(edge) && !layout.IsBoundary(edge);
-        }
+            reason = "";
+            if (layout == null || mazeRoot == null) { reason = "迷路がありません"; return false; }
+            var o = mazeRoot.InverseTransformPoint(cam.transform.position);
+            var d = mazeRoot.InverseTransformDirection(cam.transform.forward).normalized;
+            bool hitWall = layout.RaycastWall(o, d, wallHeight, AimRange, out float tWall, out var wallEdge);
 
-        bool CanUseHammer(out MazeLayout.Edge e) => hammers > 0 && GetFacingEdge(out e) && layout.HasWall(e) || Fail(out e);
-        bool CanUseWall(out MazeLayout.Edge e) => wallItems > 0 && GetFacingEdge(out e) && !layout.HasWall(e) || Fail(out e);
-        static bool Fail(out MazeLayout.Edge e) { e = default; return false; }
+            if (kind == Aim.Hammer)
+            {
+                if (!hitWall) { reason = "壊したい壁に照準を合わせてください"; return false; }
+                edge = wallEdge;
+                if (layout.IsBoundary(edge)) { reason = "外側の壁は壊せません"; return false; }
+                if (!layout.HasWall(edge)) { reason = "壊したい壁に照準を合わせてください"; return false; }
+                return true;
+            }
 
-        void UseHammer()
-        {
-            if (!CanUseHammer(out var e)) return;
-            AddEdit(e, false);
-            hammers--;
-            ShowToast("壁を壊した！");
-        }
-
-        void UseWall()
-        {
-            if (!CanUseWall(out var e)) return;
+            // 壁を作る：床に照準を当てる
+            if (d.y > -0.05f) { reason = "壁を作りたい床に照準を向けてください"; return false; }
+            float tFloor = -o.y / d.y;
+            if (tFloor > AimRange) { reason = "遠すぎます（3.5m以内）"; return false; }
+            if (hitWall && tWall < tFloor) { reason = "その場所は壁の向こう側です"; return false; }
+            var p = o + d * tFloor;
+            if (!layout.NearestEdgeToPoint(new Vector2(p.x, p.z), out edge)) { reason = "迷路の外です"; return false; }
+            if (layout.IsBoundary(edge)) { reason = "外周には作れません"; return false; }
+            if (layout.HasWall(edge)) { reason = "もう壁があります"; return false; }
             // 置いたせいで行けないマスができるなら置かない
-            layout.SetWall(e, true);
+            layout.SetWall(edge, true);
             bool ok = layout.AllConnected();
-            layout.SetWall(e, false);
-            if (!ok) { ShowToast("そこに置くと迷路が分断されるので置けません"); return; }
-            AddEdit(e, true);
-            wallItems--;
-            ShowToast("壁を作った！");
+            layout.SetWall(edge, false);
+            if (!ok) { reason = "ここに作ると迷路が分断されます"; return false; }
+            return true;
+        }
+
+        /// <summary>1回目のタップ：照準を出す</summary>
+        void StartAiming(Aim kind)
+        {
+            if (phase != Phase.Playing || mazeRoot == null) return;
+            if ((kind == Aim.Hammer ? hammers : wallItems) <= 0) return;
+            aiming = kind;
+        }
+
+        /// <summary>2回目のタップ：狙った場所に対して実行する</summary>
+        void ConfirmAim()
+        {
+            if (aiming == Aim.None) return;
+            if (!GetAimTarget(aiming, out var e, out var reason)) { ShowToast(reason, 1.5f); return; }
+            if (aiming == Aim.Hammer)
+            {
+                AddEdit(e, false);
+                hammers--;
+                ShowToast("壁を壊した！");
+            }
+            else
+            {
+                AddEdit(e, true);
+                wallItems--;
+                ShowToast("壁を作った！");
+            }
+            aiming = Aim.None;
         }
 
         void AddEdit(MazeLayout.Edge e, bool present)
@@ -789,15 +823,21 @@ namespace InvisibleMaze
             if (buzzer != null && buzzer.isPlaying) buzzer.Stop();
         }
 
-        /// <summary>アイテムを持っているとき、使える場所に色付きのバーを出す（赤：壊す壁 / 緑：壁を作る場所）</summary>
+        /// <summary>照準を出している間、狙っている場所に色付きのバーを出す（赤：壊す壁 / 緑：壁を作る場所）</summary>
         void UpdatePreview()
         {
+            // プレイ中でなくなった・アイテムがなくなったら照準をやめる
+            if (aiming != Aim.None &&
+                (phase != Phase.Playing || mazeRoot == null || (aiming == Aim.Hammer ? hammers : wallItems) <= 0))
+                aiming = Aim.None;
+
             if (previewRenderer == null) return;
             bool show = false;
-            if (phase == Phase.Playing)
+            if (aiming != Aim.None && GetAimTarget(aiming, out var e, out _))
             {
-                if (CanUseHammer(out var e)) { show = true; previewRenderer.sharedMaterial = hammerPreviewMat; PlacePreview(e); }
-                else if (CanUseWall(out e)) { show = true; previewRenderer.sharedMaterial = wallPreviewMat; PlacePreview(e); }
+                show = true;
+                previewRenderer.sharedMaterial = aiming == Aim.Hammer ? hammerPreviewMat : wallPreviewMat;
+                PlacePreview(e);
             }
             previewRenderer.enabled = show;
         }
@@ -1141,13 +1181,32 @@ namespace InvisibleMaze
             if (OverviewActive)
                 Shadowed(new Rect(0, u * 10, w, u * 5), $"俯瞰中  あと {overviewUntil - Time.time:0.0} 秒", mid, Color.cyan);
 
-            // アイテムボタン
+            // アイテム：①ボタンで照準を出す → ②狙って画面をタップで実行
             float bw = w * 0.42f, bh = u * 8, by = h - u * 22;
-            GUI.enabled = CanUseHammer(out _);
-            if (GUI.Button(new Rect(w * 0.05f, by, bw, bh), $"ハンマー ×{hammers}\n壁を壊す", button)) UseHammer();
-            GUI.enabled = CanUseWall(out _);
-            if (GUI.Button(new Rect(w * 0.53f, by, bw, bh), $"壁 ×{wallItems}\n壁を作る", button)) UseWall();
-            GUI.enabled = true;
+            if (aiming == Aim.None)
+            {
+                GUI.enabled = hammers > 0 && mazeRoot != null;
+                if (GUI.Button(new Rect(w * 0.05f, by, bw, bh), $"ハンマー ×{hammers}\n狙って壁を壊す", button)) StartAiming(Aim.Hammer);
+                GUI.enabled = wallItems > 0 && mazeRoot != null;
+                if (GUI.Button(new Rect(w * 0.53f, by, bw, bh), $"壁 ×{wallItems}\n狙って壁を作る", button)) StartAiming(Aim.Wall);
+                GUI.enabled = true;
+            }
+            else
+            {
+                bool valid = GetAimTarget(aiming, out _, out var reason);
+                DrawReticle(w, h, u, valid ? new Color(0.3f, 1f, 0.4f) : new Color(1f, 0.35f, 0.3f));
+                string guide = valid ? (aiming == Aim.Hammer ? "画面をタップして壁を壊す" : "画面をタップしてここに壁を作る") : reason;
+                Shadowed(new Rect(w * 0.05f, h * 0.5f + u * 9, w * 0.9f, u * 8), guide, mid, valid ? Color.white : new Color(1f, 0.75f, 0.6f));
+
+                if (GUI.Button(new Rect(w * 0.3f, by, w * 0.4f, bh), "キャンセル", button)) aiming = Aim.None;
+                // ボタン以外の場所をタップしたら実行（ボタンが押されたときは、そのイベントは使用済みになっている）
+                var ev = Event.current;
+                if (aiming != Aim.None && ev.type == EventType.MouseUp)
+                {
+                    ConfirmAim();
+                    ev.Use();
+                }
+            }
 
             // 俯瞰マーカーの状態
             var sb = new StringBuilder("俯瞰  ");
@@ -1158,6 +1217,42 @@ namespace InvisibleMaze
             }
             Shadowed(new Rect(u * 2, h - u * 12, w, u * 4), sb.ToString(), small, Color.white);
             Shadowed(new Rect(u * 2, h - u * 8, w, u * 4), $"壁に入った回数: {wallHitCount}", small, Color.white);
+        }
+
+        Texture2D reticleTex;
+
+        /// <summary>画面中央の照準（丸と十字）。色で「使える／使えない」を表す</summary>
+        void DrawReticle(float w, float h, float u, Color color)
+        {
+            if (reticleTex == null) reticleTex = CreateReticleTexture(128);
+            float size = u * 14f;
+            var prev = GUI.color;
+            GUI.color = new Color(0f, 0f, 0f, 0.6f);
+            GUI.DrawTexture(new Rect((w - size) * 0.5f + 2, (h - size) * 0.5f + 2, size, size), reticleTex); // 影
+            GUI.color = color;
+            GUI.DrawTexture(new Rect((w - size) * 0.5f, (h - size) * 0.5f, size, size), reticleTex);
+            GUI.color = prev;
+        }
+
+        static Texture2D CreateReticleTexture(int n)
+        {
+            var tex = new Texture2D(n, n, TextureFormat.RGBA32, false) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
+            var px = new Color32[n * n];
+            float c = (n - 1) * 0.5f, rOut = n * 0.46f, rIn = n * 0.38f;
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++)
+                {
+                    float dx = x - c, dy = y - c, r = Mathf.Sqrt(dx * dx + dy * dy);
+                    float a = 0f;
+                    if (r <= rOut && r >= rIn) a = 1f;                                    // 外側の輪
+                    if (r <= n * 0.07f) a = 1f;                                           // 中心の点
+                    if ((Mathf.Abs(dx) <= n * 0.02f || Mathf.Abs(dy) <= n * 0.02f) &&
+                        r >= n * 0.16f && r <= n * 0.3f) a = 1f;                          // 十字
+                    px[y * n + x] = new Color32(255, 255, 255, (byte)(a * 255));
+                }
+            tex.SetPixels32(px);
+            tex.Apply();
+            return tex;
         }
 
         static void Shadowed(Rect r, string text, GUIStyle style, Color color)

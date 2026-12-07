@@ -274,6 +274,62 @@ namespace InvisibleMaze
         }
 
         /// <summary>
+        /// 3Dの視線（迷路ローカル座標）が最初に当たる壁を求め、その壁1枚ぶんの位置(Edge)を返す（ハンマーの照準用）。
+        /// </summary>
+        public bool RaycastWall(Vector3 o, Vector3 d, float height, float maxT, out float hitT, out Edge edge)
+        {
+            hitT = float.MaxValue;
+            edge = default;
+            WallBox best = default;
+            Vector3 bestHit = default;
+            foreach (var w in walls)
+            {
+                var min = new Vector3(w.center.x - w.size.x * 0.5f, 0f, w.center.y - w.size.y * 0.5f);
+                var max = new Vector3(w.center.x + w.size.x * 0.5f, height, w.center.y + w.size.y * 0.5f);
+                float t0 = 0f, t1 = maxT;
+                if (!Slab(o.x, d.x, min.x, max.x, ref t0, ref t1)) continue;
+                if (!Slab(o.y, d.y, min.y, max.y, ref t0, ref t1)) continue;
+                if (!Slab(o.z, d.z, min.z, max.z, ref t0, ref t1)) continue;
+                if (t0 <= 0f) continue; // 自分が壁の中にいるときは、その壁は狙わない
+                if (t0 < hitT) { hitT = t0; best = w; bestHit = o + d * t0; }
+            }
+            if (hitT == float.MaxValue) return false;
+
+            // 当たった点から、壁1枚ぶん（セルの1辺）の位置を求める
+            if (best.size.x >= best.size.y)
+            {
+                int z = Mathf.RoundToInt((best.center.y - origin.y) / cellSize);
+                int x = Mathf.Clamp(Mathf.FloorToInt((bestHit.x - origin.x) / cellSize), 0, cells - 1);
+                edge = new Edge { horizontal = true, x = x, z = z };
+            }
+            else
+            {
+                int x = Mathf.RoundToInt((best.center.x - origin.x) / cellSize);
+                int z = Mathf.Clamp(Mathf.FloorToInt((bestHit.z - origin.y) / cellSize), 0, cells - 1);
+                edge = new Edge { horizontal = false, x = x, z = z };
+            }
+            return IsValid(edge);
+        }
+
+        /// <summary>床の上の点(XZ)に一番近い、マスの境目（壁を置ける位置）を返す（壁アイテムの照準用）。迷路の外なら false</summary>
+        public bool NearestEdgeToPoint(Vector2 p, out Edge edge)
+        {
+            edge = default;
+            float fx = (p.x - origin.x) / cellSize, fz = (p.y - origin.y) / cellSize;
+            if (fx < 0f || fz < 0f || fx >= cells || fz >= cells) return false;
+            int cx = Mathf.FloorToInt(fx), cz = Mathf.FloorToInt(fz);
+            float lx = fx - cx, lz = fz - cz;
+            float dLeft = lx, dRight = 1f - lx, dDown = lz, dUp = 1f - lz;
+            float m = Mathf.Min(Mathf.Min(dLeft, dRight), Mathf.Min(dDown, dUp));
+            var c = new Vector2Int(cx, cz);
+            if (m == dLeft) edge = EdgeBetween(c, Vector2Int.left);
+            else if (m == dRight) edge = EdgeBetween(c, Vector2Int.right);
+            else if (m == dDown) edge = EdgeBetween(c, Vector2Int.down);
+            else edge = EdgeBetween(c, Vector2Int.up);
+            return IsValid(edge);
+        }
+
+        /// <summary>
         /// 点aから点bへの線分(XZ)が、どれかの壁を横切るか（見通しの判定用）。
         /// スラブ法で、線分と各壁の長方形が交わるかを調べる。
         /// </summary>
