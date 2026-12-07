@@ -1,0 +1,36 @@
+# Unity が自動生成するもの
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+*.csproj
+*.sln
+*.slnx
+*.suo
+*.user
+*.pidb
+*.booproj
+*.pdb
+*.mdb
+*.apk
+*.aab
+*.ipa
+.vs/
+.vscode/
+.idea/
+.DS_Store
+
+# 使わない Vuforia サンプル（宇宙飛行士モデル 約90MB）
+/Assets/SamplesResources/
+/Assets/SamplesResources.meta
+
+# CI が一時的に作るファイル
+.lfs-assets-id
+
+# ローカル専用の秘密情報（Vuforiaのライセンスキーなど）
+/.secrets/

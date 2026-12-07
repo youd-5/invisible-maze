@@ -1,0 +1,2 @@
+# Vuforia パッケージ（約130MB）は Git LFS で管理
+Packages/*.tgz filter=lfs diff=lfs merge=lfs -text

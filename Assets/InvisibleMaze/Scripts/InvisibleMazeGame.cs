@@ -1,0 +1,911 @@
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using UnityEngine;
+using Vuforia;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+namespace InvisibleMaze
+{
+    /// <summary>
+    /// AR迷路 鬼ごっこ（2人用）。
+    /// ・最初に役（鬼 / 逃げる役）を選び、同じWi-Fiで2台をつなぐ（逃げる役が鬼のIPを入力）
+    /// ・スタートマーカーを読む → その場所に迷路が出る（以降ずっと見える）。迷路の形は鬼のスマホが決める
+    /// ・2人とも迷路を置けたら、鬼が「スタート」→ 3秒後に開始。制限時間1分
+    /// ・俯瞰マーカー → 迷路を真上から見た図に、自分・相手の位置と相手までのルートを数秒表示
+    /// ・アイテムマーカー → ハンマー（目の前の壁を壊す）/ 壁（目の前に壁を作る）が手に入る
+    /// ・スマホが壁の中に入る → ブザー＋振動
+    /// ・鬼が逃げる役の背中のマーカーを読む → 鬼の勝ち。時間切れ → 逃げる役の勝ち
+    /// </summary>
+    public class InvisibleMazeGame : MonoBehaviour
+    {
+        enum Role { None, Oni, Runner }
+        enum Phase { Lobby = 0, Countdown = 1, Playing = 2, OniWin = 3, RunnerWin = 4 }
+
+        struct WallEdit
+        {
+            public string id;
+            public MazeLayout.Edge edge;
+            public bool present;
+            public float t;
+        }
+
+        [Header("マーカー画像（印刷したものと同じ画像）")]
+        public Texture2D startMarker;
+        [Tooltip("逃げる役が背中に付けるマーカー")] public Texture2D runnerMarker;
+        [Tooltip("道中に置く俯瞰マーカー")] public Texture2D[] overviewMarkers;
+        public Texture2D hammerMarker;
+        public Texture2D wallItemMarker;
+        [Tooltip("印刷したマーカーの横幅（メートル）。実物を測って合わせること")]
+        public float markerWidth = 0.20f;
+
+        [Header("迷路サイズ")]
+        [Tooltip("迷路の一辺（メートル）")] public float mazeSize = 3f;
+        [Tooltip("壁の高さ（メートル）")] public float wallHeight = 3f;
+        [Tooltip("一辺のマス数。3m÷4 = 通路幅75cm")] public int cells = 4;
+        [Tooltip("壁の厚み（メートル）")] public float wallThickness = 0.06f;
+        [Tooltip("スタートマーカーの中心から迷路の入口までの距離（メートル）")] public float entranceGap = 0.15f;
+        [Tooltip("回り道を作るために追加で取り除く内側の壁の数")] public int extraOpenings = 3;
+        [Tooltip("0なら毎回ランダムな迷路。それ以外は固定の迷路（鬼側の設定が使われる）")] public int seed = 0;
+
+        [Header("ルール")]
+        public float timeLimit = 60f;
+        public float countdown = 3f;
+        [Tooltip("俯瞰図を表示する秒数")] public float overviewDuration = 5f;
+        [Tooltip("同じ俯瞰マーカーを再使用できるまでの秒数")] public float overviewCooldown = 20f;
+        [Tooltip("同じアイテムマーカーから再びアイテムを取れるまでの秒数")] public float itemCooldown = 20f;
+        [Tooltip("アイテムを同時に持てる数（種類ごと）")] public int maxItems = 3;
+        [Tooltip("スマホを点ではなくこの半径の円として当たり判定する（メートル）")] public float playerRadius = 0.08f;
+
+        [Header("見た目")]
+        [Tooltip("壁のマテリアル（不透明）")] public Material wallMaterial;
+        public Color wallColor = new Color(0.55f, 0.75f, 0.95f, 1f);
+        public Color overviewBackground = new Color(0.08f, 0.1f, 0.15f, 1f);
+        [Tooltip("迷路を描くレイヤー（ARカメラと俯瞰カメラの両方に映る）")] public int mazeLayer = 29;
+        [Tooltip("俯瞰図にだけ映すもの（床・位置・ルート）のレイヤー")] public int overviewOnlyLayer = 30;
+
+        [Header("デバッグ")]
+        [Tooltip("相手がいなくても鬼がスタートできる（エディタでの確認用）")] public bool allowSoloStart = false;
+
+        // --- 役割と通信 ---
+        Role role = Role.None;
+        MazeNet net;
+        string ipInput = "192.168.";
+        string localIp = "";
+        float nextSendTime;
+
+        // --- 共有される状態（鬼が決める） ---
+        Phase phase = Phase.Lobby;
+        int mazeSeed;
+        int round;
+        float phaseEnd;   // 鬼側：今のフェーズが終わる時刻
+        float timeLeft;   // 今のフェーズの残り秒数（逃げる役は鬼から受け取る）
+
+        // --- 相手 ---
+        bool remoteAnchored;
+        Vector2 remotePos, remotePosSmooth;
+        float remoteYaw;
+
+        // --- 迷路 ---
+        bool anchored;
+        Vector3 anchorPos, anchorFwd;
+        MazeLayout layout;
+        int builtSeed;
+        int builtEditCount = -1;
+        Transform mazeRoot, wallsRoot;
+        readonly List<WallEdit> edits = new List<WallEdit>();
+        int editCounter;
+
+        // --- 俯瞰図・目印 ---
+        Transform myIcon, remoteIcon, previewBar;
+        readonly List<Transform> routeSegments = new List<Transform>();
+        Renderer previewRenderer;
+        Material wallMat, floorMat, meMat, oniMat, runnerMat, routeMat, hammerPreviewMat, wallPreviewMat;
+        Camera cam, overviewCam;
+        float overviewUntil;
+
+        // --- マーカー ---
+        ImageTargetBehaviour startTarget, runnerTarget, hammerTarget, wallItemTarget;
+        readonly Dictionary<ImageTargetBehaviour, string> overviewTargets = new Dictionary<ImageTargetBehaviour, string>();
+        readonly Dictionary<string, float> readyTime = new Dictionary<string, float>();
+        readonly Dictionary<ObserverBehaviour, Status> lastStatus = new Dictionary<ObserverBehaviour, Status>();
+
+        // --- プレイヤー ---
+        int hammers, wallItems;
+        bool insideWall;
+        int wallHitCount;
+        float nextVibrateTime;
+        string toast;
+        float toastUntil;
+        AudioSource buzzer;
+
+        bool IsHost => role == Role.Oni;
+        bool Ended => phase == Phase.OniWin || phase == Phase.RunnerWin;
+        bool OverviewActive => phase == Phase.Playing && Time.time < overviewUntil;
+        float PlayElapsed => phase == Phase.Playing ? timeLimit - timeLeft : 0f;
+
+        // ================================================================
+        void Awake()
+        {
+            cam = Camera.main;
+            buzzer = gameObject.AddComponent<AudioSource>();
+            buzzer.clip = CreateBuzzerClip();
+            buzzer.loop = true;
+            buzzer.playOnAwake = false;
+
+            var baseMat = wallMaterial != null ? wallMaterial : new Material(Shader.Find("Standard"));
+            Material Make(Color c) => new Material(baseMat) { color = c };
+            wallMat = Make(wallColor);
+            floorMat = Make(new Color(0.25f, 0.28f, 0.3f));
+            meMat = Make(new Color(1f, 0.85f, 0.1f));
+            oniMat = Make(new Color(1f, 0.2f, 0.2f));
+            runnerMat = Make(new Color(0.2f, 0.9f, 0.5f));
+            routeMat = Make(new Color(1f, 1f, 1f));
+            hammerPreviewMat = Make(new Color(1f, 0.3f, 0.1f));
+            wallPreviewMat = Make(new Color(0.2f, 1f, 0.4f));
+
+            cam.cullingMask &= ~(1 << overviewOnlyLayer); // ARカメラには俯瞰専用のものを映さない
+            CreateOverviewCamera();
+
+            VuforiaApplication.Instance.OnVuforiaStarted += OnVuforiaStarted;
+        }
+
+        void OnDestroy()
+        {
+            if (VuforiaApplication.Instance != null)
+                VuforiaApplication.Instance.OnVuforiaStarted -= OnVuforiaStarted;
+            net?.Dispose();
+        }
+
+        void CreateOverviewCamera()
+        {
+            overviewCam = new GameObject("OverviewCamera").AddComponent<Camera>();
+            overviewCam.orthographic = true;
+            overviewCam.clearFlags = CameraClearFlags.SolidColor;
+            overviewCam.backgroundColor = overviewBackground;
+            overviewCam.cullingMask = (1 << mazeLayer) | (1 << overviewOnlyLayer);
+            overviewCam.depth = cam.depth + 10; // ARカメラの映像より手前に描く
+            overviewCam.nearClipPlane = 0.1f;
+            overviewCam.farClipPlane = 30f;
+            overviewCam.enabled = false;
+        }
+
+        void OnVuforiaStarted()
+        {
+            // 歩き回ってもマーカーの位置を覚えておくためにデバイストラッキングを有効化
+            var dpb = VuforiaBehaviour.Instance.DevicePoseBehaviour;
+            if (dpb != null && !dpb.enabled) dpb.enabled = true;
+
+            var factory = VuforiaBehaviour.Instance.ObserverFactory;
+            startTarget = CreateTarget(factory, startMarker, "Start");
+            runnerTarget = CreateTarget(factory, runnerMarker, "Runner");
+            hammerTarget = CreateTarget(factory, hammerMarker, "Item_Hammer");
+            wallItemTarget = CreateTarget(factory, wallItemMarker, "Item_Wall");
+            if (overviewMarkers != null)
+            {
+                for (int i = 0; i < overviewMarkers.Length; i++)
+                {
+                    string label = ((char)('A' + i)).ToString();
+                    var t = CreateTarget(factory, overviewMarkers[i], "Overview_" + label);
+                    if (t != null) overviewTargets[t] = label;
+                }
+            }
+        }
+
+        ImageTargetBehaviour CreateTarget(ObserverFactory factory, Texture2D tex, string targetName)
+        {
+            if (tex == null) { Debug.LogWarning($"[InvisibleMaze] {targetName} の画像が未設定です"); return null; }
+            var target = factory.CreateImageTarget(ToRGB24(tex), markerWidth, targetName);
+            target.OnTargetStatusChanged += OnTargetStatusChanged;
+            return target;
+        }
+
+        /// <summary>Vuforiaに渡せる形式（RGB24・読み取り可能）にコピーする</summary>
+        static Texture2D ToRGB24(Texture2D src)
+        {
+            var dst = new Texture2D(src.width, src.height, TextureFormat.RGB24, false);
+            dst.SetPixels32(src.GetPixels32());
+            dst.Apply();
+            return dst;
+        }
+
+        // ================================================================
+        // 役割の選択
+        void ChooseRole(Role r)
+        {
+            role = r;
+            net = new MazeNet(r == Role.Oni);
+            localIp = MazeNet.LocalIPv4();
+            if (IsHost) NewRound(); // 鬼が最初の迷路を決める
+        }
+
+        /// <summary>鬼：新しいラウンドを始める（迷路を作り直してロビーへ）</summary>
+        void NewRound()
+        {
+            round++;
+            mazeSeed = seed != 0 ? seed : Random.Range(1, int.MaxValue);
+            phase = Phase.Lobby;
+            ResetRoundLocal();
+        }
+
+        /// <summary>ラウンドごとにリセットするもの（両方の役で使う）</summary>
+        void ResetRoundLocal()
+        {
+            edits.Clear();
+            editCounter = 0;
+            hammers = wallItems = 0;
+            wallHitCount = 0;
+            overviewUntil = 0f;
+            readyTime.Clear();
+            builtEditCount = -1;
+            StopBuzzer();
+        }
+
+        // ================================================================
+        // マーカーイベント
+        void OnTargetStatusChanged(ObserverBehaviour behaviour, TargetStatus status)
+        {
+            lastStatus.TryGetValue(behaviour, out var prev);
+            lastStatus[behaviour] = status.Status;
+
+            // 「カメラに映って新しく認識された瞬間」だけをイベントとして扱う
+            bool justRecognized = status.Status == Status.TRACKED && prev != Status.TRACKED;
+            if (!justRecognized || role == Role.None) return;
+
+            if (behaviour == startTarget) SetAnchor(startTarget.transform.position, startTarget.transform.forward);
+            else if (behaviour == runnerTarget) OnRunnerMarker();
+            else if (behaviour == hammerTarget) OnItemMarker("hammer");
+            else if (behaviour == wallItemTarget) OnItemMarker("wall");
+            else if (behaviour is ImageTargetBehaviour it && overviewTargets.TryGetValue(it, out var label)) OnOverviewMarker(label);
+        }
+
+        void SetAnchor(Vector3 pos, Vector3 fwd)
+        {
+            if (!anchored) ShowToast("迷路を置きました");
+            anchored = true;
+            anchorPos = pos;
+            anchorFwd = fwd;
+        }
+
+        void OnRunnerMarker()
+        {
+            if (role != Role.Oni || phase != Phase.Playing) return;
+            phase = Phase.OniWin; // 次の送信で逃げる役にも伝わる
+            EndRoundLocal();
+        }
+
+        bool UseCooldown(string key, float cooldown, string name)
+        {
+            readyTime.TryGetValue(key, out var ready);
+            if (Time.time < ready)
+            {
+                ShowToast($"{name} はあと {Mathf.CeilToInt(ready - Time.time)} 秒使えません");
+                return false;
+            }
+            readyTime[key] = Time.time + cooldown;
+            return true;
+        }
+
+        void OnOverviewMarker(string label)
+        {
+            if (phase != Phase.Playing) return;
+            if (!UseCooldown("overview_" + label, overviewCooldown, $"俯瞰マーカー {label}")) return;
+            overviewUntil = Time.time + overviewDuration;
+        }
+
+        void OnItemMarker(string kind)
+        {
+            if (phase != Phase.Playing) return;
+            bool hammer = kind == "hammer";
+            if ((hammer ? hammers : wallItems) >= maxItems) { ShowToast("これ以上持てません"); return; }
+            if (!UseCooldown("item_" + kind, itemCooldown, hammer ? "ハンマー" : "壁アイテム")) return;
+            if (hammer) hammers++; else wallItems++;
+            ShowToast(hammer ? "ハンマーを手に入れた！" : "壁を手に入れた！");
+        }
+
+        // ================================================================
+        // アイテムを使う
+
+        /// <summary>自分のいるマスから、スマホを向けている方向の壁（の場所）</summary>
+        bool GetFacingEdge(out MazeLayout.Edge edge)
+        {
+            edge = default;
+            if (layout == null || mazeRoot == null) return false;
+            var cell = layout.CellOf(PlayerLocalXZ());
+            var f = mazeRoot.InverseTransformDirection(cam.transform.forward);
+            var dir = Mathf.Abs(f.x) > Mathf.Abs(f.z)
+                ? (f.x > 0 ? Vector2Int.right : Vector2Int.left)
+                : (f.z > 0 ? Vector2Int.up : Vector2Int.down);
+            edge = layout.EdgeBetween(cell, dir);
+            return layout.IsValid(edge) && !layout.IsBoundary(edge);
+        }
+
+        bool CanUseHammer(out MazeLayout.Edge e) => hammers > 0 && GetFacingEdge(out e) && layout.HasWall(e) || Fail(out e);
+        bool CanUseWall(out MazeLayout.Edge e) => wallItems > 0 && GetFacingEdge(out e) && !layout.HasWall(e) || Fail(out e);
+        static bool Fail(out MazeLayout.Edge e) { e = default; return false; }
+
+        void UseHammer()
+        {
+            if (!CanUseHammer(out var e)) return;
+            AddEdit(e, false);
+            hammers--;
+            ShowToast("壁を壊した！");
+        }
+
+        void UseWall()
+        {
+            if (!CanUseWall(out var e)) return;
+            // 置いたせいで行けないマスができるなら置かない
+            layout.SetWall(e, true);
+            bool ok = layout.AllConnected();
+            layout.SetWall(e, false);
+            if (!ok) { ShowToast("そこに置くと迷路が分断されるので置けません"); return; }
+            AddEdit(e, true);
+            wallItems--;
+            ShowToast("壁を作った！");
+        }
+
+        void AddEdit(MazeLayout.Edge e, bool present)
+        {
+            string id = (IsHost ? "O" : "R") + (++editCounter);
+            edits.Add(new WallEdit { id = id, edge = e, present = present, t = PlayElapsed });
+        }
+
+        // ================================================================
+        void Update()
+        {
+            HandleDebugKeys();
+            if (role == Role.None) return;
+
+            ReceivePackets();
+            if (IsHost) UpdateHostPhase();
+
+            // スタートマーカーが近くでしっかり見えている間は、迷路の位置を補正し続ける
+            if (startTarget != null && startTarget.TargetStatus.Status == Status.TRACKED &&
+                Vector3.Distance(cam.transform.position, startTarget.transform.position) < 1.5f)
+            {
+                SetAnchor(startTarget.transform.position, startTarget.transform.forward);
+            }
+
+            EnsureMaze();
+            if (mazeRoot != null) PlaceMaze();
+
+            if (phase == Phase.Playing && mazeRoot != null) UpdateWallCheck();
+            else if (insideWall) StopBuzzer();
+
+            remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
+            UpdatePreview();
+            UpdateOverview();
+
+            if (Time.time >= nextSendTime)
+            {
+                nextSendTime = Time.time + 0.1f;
+                SendState();
+            }
+        }
+
+        void UpdateHostPhase()
+        {
+            switch (phase)
+            {
+                case Phase.Countdown:
+                    timeLeft = phaseEnd - Time.time;
+                    if (timeLeft <= 0f) { phase = Phase.Playing; phaseEnd = Time.time + timeLimit; timeLeft = timeLimit; }
+                    break;
+                case Phase.Playing:
+                    timeLeft = Mathf.Max(0f, phaseEnd - Time.time);
+                    if (timeLeft <= 0f) { phase = Phase.RunnerWin; EndRoundLocal(); }
+                    break;
+            }
+        }
+
+        void EndRoundLocal()
+        {
+            overviewUntil = 0f;
+            StopBuzzer();
+        }
+
+        bool CanHostStart => anchored && (remoteAnchored && net.Connected || allowSoloStart);
+
+        void HostStart()
+        {
+            if (!CanHostStart || phase != Phase.Lobby) return;
+            phase = Phase.Countdown;
+            phaseEnd = Time.time + countdown;
+        }
+
+        // ================================================================
+        // 通信
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        void SendState()
+        {
+            if (net == null) return;
+            var p = mazeRoot != null ? PlayerLocalXZ() : Vector2.zero;
+            float yaw = mazeRoot != null ? PlayerYaw() : 0f;
+            var sb = new StringBuilder();
+            sb.Append("IM2|").Append(IsHost ? "O" : "R")
+              .Append('|').Append(anchored && mazeRoot != null ? 1 : 0)
+              .Append('|').Append(p.x.ToString("F3", Inv))
+              .Append('|').Append(p.y.ToString("F3", Inv))
+              .Append('|').Append(yaw.ToString("F1", Inv))
+              .Append('|').Append(IsHost ? mazeSeed : 0)
+              .Append('|').Append(round)
+              .Append('|').Append((int)phase)
+              .Append('|').Append(timeLeft.ToString("F2", Inv))
+              .Append('|');
+            foreach (var e in edits)
+            {
+                sb.Append(e.id).Append(',').Append(e.edge.horizontal ? 1 : 0).Append(',')
+                  .Append(e.edge.x).Append(',').Append(e.edge.z).Append(',')
+                  .Append(e.present ? 1 : 0).Append(',').Append(e.t.ToString("F2", Inv)).Append(';');
+            }
+            net.Send(sb.ToString());
+        }
+
+        void ReceivePackets()
+        {
+            if (net == null) return;
+            foreach (var msg in net.Receive())
+            {
+                var f = msg.Split('|');
+                if (f.Length < 11 || f[0] != "IM2") continue;
+                bool fromHost = f[1] == "O";
+                if (fromHost == IsHost) continue; // 同じ役どうしはつながない
+
+                remoteAnchored = f[2] == "1";
+                remotePos = new Vector2(ParseF(f[3]), ParseF(f[4]));
+                remoteYaw = ParseF(f[5]);
+                int pktRound = int.Parse(f[7], Inv);
+
+                if (!IsHost)
+                {
+                    // 逃げる役：迷路・ラウンド・フェーズ・残り時間は鬼に合わせる
+                    if (pktRound != round)
+                    {
+                        round = pktRound;
+                        ResetRoundLocal();
+                    }
+                    mazeSeed = int.Parse(f[6], Inv);
+                    var newPhase = (Phase)int.Parse(f[8], Inv);
+                    if (newPhase != phase && (newPhase == Phase.OniWin || newPhase == Phase.RunnerWin)) EndRoundLocal();
+                    phase = newPhase;
+                    timeLeft = ParseF(f[9]);
+                }
+
+                if (pktRound == round) MergeEdits(f[10]);
+            }
+        }
+
+        void MergeEdits(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            foreach (var item in s.Split(';'))
+            {
+                var p = item.Split(',');
+                if (p.Length < 6 || edits.Any(e => e.id == p[0])) continue;
+                edits.Add(new WallEdit
+                {
+                    id = p[0],
+                    edge = new MazeLayout.Edge { horizontal = p[1] == "1", x = int.Parse(p[2], Inv), z = int.Parse(p[3], Inv) },
+                    present = p[4] == "1",
+                    t = ParseF(p[5]),
+                });
+            }
+        }
+
+        static float ParseF(string s) => float.TryParse(s, NumberStyles.Float, Inv, out var v) ? v : 0f;
+
+        // ================================================================
+        // 迷路の生成・配置
+
+        /// <summary>迷路の形（seed＋壁の編集）が変わっていたら作り直す</summary>
+        void EnsureMaze()
+        {
+            if (!anchored || mazeSeed == 0) return;
+            if (layout != null && builtSeed == mazeSeed && builtEditCount == edits.Count) return;
+
+            // 両方のスマホで同じ結果になるよう、元の迷路に編集を「時刻→ID」の順で当てはめる
+            layout = new MazeLayout(Mathf.Max(2, cells), mazeSize, wallThickness, entranceGap, mazeSeed, extraOpenings);
+            foreach (var e in edits.OrderBy(e => e.t).ThenBy(e => e.id, System.StringComparer.Ordinal))
+                layout.SetWall(e.edge, e.present);
+            layout.RebuildBoxes();
+
+            bool firstBuild = mazeRoot == null || builtSeed != mazeSeed;
+            builtSeed = mazeSeed;
+            builtEditCount = edits.Count;
+            if (firstBuild) BuildMazeObjects(); else BuildWalls();
+        }
+
+        void PlaceMaze()
+        {
+            var fwd = Vector3.ProjectOnPlane(anchorFwd, Vector3.up);
+            if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up);
+            mazeRoot.SetPositionAndRotation(anchorPos, Quaternion.LookRotation(fwd.normalized, Vector3.up));
+        }
+
+        void BuildMazeObjects()
+        {
+            if (mazeRoot != null) Destroy(mazeRoot.gameObject);
+            routeSegments.Clear();
+            mazeRoot = new GameObject("MazeRoot").transform;
+            wallsRoot = new GameObject("Walls").transform;
+            wallsRoot.SetParent(mazeRoot, false);
+            BuildWalls();
+
+            // 俯瞰図だけに映す床（ARでは本物の床を隠さないように）
+            float W = layout.Width;
+            AddBlock(mazeRoot, "OverviewFloor", PrimitiveType.Cube, overviewOnlyLayer, floorMat,
+                new Vector3(layout.origin.x + W * 0.5f, -0.02f, layout.origin.y + W * 0.5f - 0.25f),
+                new Vector3(W + 1f, 0.02f, W + 1.5f));
+
+            myIcon = CreateIcon("Me", meMat);
+            remoteIcon = CreateIcon("Remote", IsHost ? runnerMat : oniMat);
+
+            // アイテムを使う場所の目印（ARで見える）
+            var bar = AddBlock(mazeRoot, "ItemPreview", PrimitiveType.Cube, mazeLayer, hammerPreviewMat, Vector3.zero, Vector3.one);
+            previewBar = bar.transform;
+            previewRenderer = bar.GetComponent<Renderer>();
+            previewRenderer.enabled = false;
+        }
+
+        void BuildWalls()
+        {
+            for (int i = wallsRoot.childCount - 1; i >= 0; i--) Destroy(wallsRoot.GetChild(i).gameObject);
+            foreach (var w in layout.walls)
+            {
+                AddBlock(wallsRoot, "Wall", PrimitiveType.Cube, mazeLayer, wallMat,
+                    new Vector3(w.center.x, wallHeight * 0.5f, w.center.y),
+                    new Vector3(w.size.x, wallHeight, w.size.y));
+            }
+        }
+
+        Transform CreateIcon(string name, Material mat)
+        {
+            var icon = new GameObject(name).transform;
+            icon.SetParent(mazeRoot, false);
+            var body = AddBlock(icon, "Body", PrimitiveType.Sphere, overviewOnlyLayer, mat, Vector3.zero, Vector3.one * 0.28f);
+            AddBlock(icon, "Nose", PrimitiveType.Cube, overviewOnlyLayer, mat, new Vector3(0, 0, 0.2f), new Vector3(0.08f, 0.08f, 0.25f));
+            icon.gameObject.SetActive(false);
+            return icon;
+        }
+
+        GameObject AddBlock(Transform parent, string name, PrimitiveType type, int layer, Material mat, Vector3 localPos, Vector3 localScale)
+        {
+            var go = GameObject.CreatePrimitive(type);
+            Destroy(go.GetComponent<Collider>());
+            go.name = name;
+            go.layer = layer;
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = localPos;
+            go.transform.localScale = localScale;
+            var r = go.GetComponent<Renderer>();
+            r.sharedMaterial = mat;
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            return go;
+        }
+
+        // ================================================================
+        void UpdateWallCheck()
+        {
+            bool nowInside = layout.IsInsideWall(PlayerLocalXZ(), playerRadius);
+            if (nowInside && !insideWall)
+            {
+                wallHitCount++;
+                buzzer.Play();
+                nextVibrateTime = 0f;
+            }
+            else if (!nowInside && insideWall)
+            {
+                StopBuzzer();
+            }
+            insideWall = nowInside;
+
+            if (insideWall && Time.time >= nextVibrateTime)
+            {
+#if UNITY_ANDROID || UNITY_IOS
+                Handheld.Vibrate();
+#endif
+                nextVibrateTime = Time.time + 0.4f;
+            }
+        }
+
+        void StopBuzzer()
+        {
+            insideWall = false;
+            if (buzzer != null && buzzer.isPlaying) buzzer.Stop();
+        }
+
+        /// <summary>アイテムを持っているとき、使える場所に色付きのバーを出す（赤：壊す壁 / 緑：壁を作る場所）</summary>
+        void UpdatePreview()
+        {
+            if (previewRenderer == null) return;
+            bool show = false;
+            if (phase == Phase.Playing)
+            {
+                if (CanUseHammer(out var e)) { show = true; previewRenderer.sharedMaterial = hammerPreviewMat; PlacePreview(e); }
+                else if (CanUseWall(out e)) { show = true; previewRenderer.sharedMaterial = wallPreviewMat; PlacePreview(e); }
+            }
+            previewRenderer.enabled = show;
+        }
+
+        void PlacePreview(MazeLayout.Edge e)
+        {
+            var c = layout.EdgeCenter(e, out bool alongX);
+            float len = layout.cellSize * 0.9f;
+            previewBar.localPosition = new Vector3(c.x, 1.2f, c.y);
+            previewBar.localScale = alongX ? new Vector3(len, 0.06f, 0.12f) : new Vector3(0.12f, 0.06f, len);
+        }
+
+        /// <summary>俯瞰カメラを迷路の真上に置き、自分・相手・ルートを描く</summary>
+        void UpdateOverview()
+        {
+            bool show = mazeRoot != null && (OverviewActive || Ended);
+            overviewCam.enabled = show;
+            if (myIcon != null) myIcon.gameObject.SetActive(show);
+            if (remoteIcon != null) remoteIcon.gameObject.SetActive(show && net.Connected);
+            if (!show) { SetRouteVisible(0); return; }
+
+            float iconY = wallHeight + 0.3f;
+            var me = PlayerLocalXZ();
+            myIcon.localPosition = new Vector3(me.x, iconY, me.y);
+            myIcon.localRotation = Quaternion.Euler(0, PlayerYaw(), 0);
+            remoteIcon.localPosition = new Vector3(remotePosSmooth.x, iconY, remotePosSmooth.y);
+            remoteIcon.localRotation = Quaternion.Euler(0, remoteYaw, 0);
+
+            // 自分 → 相手 の最短ルート
+            if (net.Connected)
+            {
+                var cellsPath = layout.FindPath(layout.CellOf(me), layout.CellOf(remotePosSmooth));
+                var pts = new List<Vector2> { me };
+                pts.AddRange(cellsPath.Select(c => layout.CellCenter(c)));
+                pts.Add(remotePosSmooth);
+                DrawRoute(pts, wallHeight + 0.15f);
+            }
+            else SetRouteVisible(0);
+
+            // 迷路の中心の真上から、迷路の奥が画面の上になるように見下ろす
+            float W = layout.Width;
+            var centerLocal = new Vector3(layout.origin.x + W * 0.5f, wallHeight + 10f, layout.origin.y + W * 0.5f);
+            overviewCam.transform.SetPositionAndRotation(
+                mazeRoot.TransformPoint(centerLocal),
+                mazeRoot.rotation * Quaternion.Euler(90f, 0f, 0f));
+            float half = (W + 1f) * 0.5f;
+            float aspect = Mathf.Max(0.1f, (float)Screen.width / Screen.height);
+            overviewCam.orthographicSize = Mathf.Max(half, half / aspect);
+        }
+
+        void DrawRoute(List<Vector2> pts, float y)
+        {
+            int n = pts.Count - 1;
+            while (routeSegments.Count < n)
+                routeSegments.Add(AddBlock(mazeRoot, "Route", PrimitiveType.Cube, overviewOnlyLayer, routeMat, Vector3.zero, Vector3.one).transform);
+            for (int i = 0; i < n; i++)
+            {
+                var a = pts[i];
+                var b = pts[i + 1];
+                var d = b - a;
+                var seg = routeSegments[i];
+                seg.localPosition = new Vector3((a.x + b.x) * 0.5f, y, (a.y + b.y) * 0.5f);
+                seg.localRotation = Quaternion.Euler(0, Mathf.Atan2(d.x, d.y) * Mathf.Rad2Deg, 0);
+                seg.localScale = new Vector3(0.1f, 0.02f, d.magnitude + 0.1f);
+            }
+            SetRouteVisible(n);
+        }
+
+        void SetRouteVisible(int n)
+        {
+            for (int i = 0; i < routeSegments.Count; i++) routeSegments[i].gameObject.SetActive(i < n);
+        }
+
+        Vector2 PlayerLocalXZ()
+        {
+            var p = mazeRoot.InverseTransformPoint(cam.transform.position);
+            return new Vector2(p.x, p.z);
+        }
+
+        float PlayerYaw()
+        {
+            var f = mazeRoot.InverseTransformDirection(cam.transform.forward);
+            return Mathf.Atan2(f.x, f.z) * Mathf.Rad2Deg;
+        }
+
+        void ShowToast(string text, float seconds = 2.5f)
+        {
+            toast = text;
+            toastUntil = Time.time + seconds;
+        }
+
+        // ================================================================
+        // デバッグ用（エディタでマーカー無しで動作確認）
+        //   S: 迷路を置く（カメラの足元）  O: 俯瞰  H: ハンマー入手  W: 壁入手  C: 鬼の勝ちにする
+        void HandleDebugKeys()
+        {
+#if ENABLE_INPUT_SYSTEM
+            var kb = Keyboard.current;
+            if (kb == null || role == Role.None) return;
+            if (kb.sKey.wasPressedThisFrame) SetAnchor(cam.transform.position - Vector3.up * 1.4f, cam.transform.forward);
+            if (kb.oKey.wasPressedThisFrame) OnOverviewMarker("DEBUG");
+            if (kb.hKey.wasPressedThisFrame) OnItemMarker("hammer");
+            if (kb.wKey.wasPressedThisFrame) OnItemMarker("wall");
+            if (kb.cKey.wasPressedThisFrame) OnRunnerMarker();
+#endif
+        }
+
+        // ================================================================
+        // 画面表示
+        GUIStyle big, mid, small, button;
+
+        void OnGUI()
+        {
+            float u = Screen.height / 100f; // 画面の高さの1%
+            if (big == null)
+            {
+                big = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold, wordWrap = true };
+                mid = new GUIStyle(big);
+                small = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.UpperLeft };
+                button = new GUIStyle(GUI.skin.button);
+            }
+            big.fontSize = (int)(u * 7);
+            mid.fontSize = (int)(u * 3f);
+            small.fontSize = (int)(u * 2.3f);
+            button.fontSize = (int)(u * 3f);
+            GUI.skin.textField.fontSize = (int)(u * 3.5f);
+            float w = Screen.width;
+            float h = Screen.height;
+
+            if (role == Role.None)
+            {
+                Shadowed(new Rect(0, u * 15, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
+                Shadowed(new Rect(0, u * 32, w, u * 5), "役を選んでください", mid, Color.white);
+                if (GUI.Button(new Rect(w * 0.15f, u * 42, w * 0.7f, u * 10), "鬼", button)) ChooseRole(Role.Oni);
+                if (GUI.Button(new Rect(w * 0.15f, u * 56, w * 0.7f, u * 10), "逃げる役", button)) ChooseRole(Role.Runner);
+                return;
+            }
+
+            if (net.Error != null) Shadowed(new Rect(0, h - u * 5, w, u * 4), net.Error, small, Color.red);
+
+            // 壁の中にいるときは画面を赤く
+            if (insideWall)
+            {
+                GUI.color = new Color(1f, 0f, 0f, 0.35f);
+                GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+                GUI.color = Color.white;
+                Shadowed(new Rect(0, u * 40, w, u * 10), "壁の中！", big, Color.red);
+            }
+
+            string roleName = IsHost ? "鬼" : "逃げる役";
+            Color roleColor = IsHost ? new Color(1f, 0.4f, 0.4f) : new Color(0.4f, 1f, 0.6f);
+
+            switch (phase)
+            {
+                case Phase.Lobby: DrawLobby(u, w, roleName, roleColor); break;
+
+                case Phase.Countdown:
+                    Shadowed(new Rect(0, u * 30, w, u * 20), Mathf.CeilToInt(Mathf.Max(timeLeft, 0.01f)).ToString(), big, Color.white);
+                    Shadowed(new Rect(0, u * 50, w, u * 6), $"あなたは {roleName}", mid, roleColor);
+                    break;
+
+                case Phase.Playing: DrawPlaying(u, w, h, roleName, roleColor); break;
+
+                default:
+                {
+                    bool iWon = (phase == Phase.OniWin) == IsHost;
+                    string result = phase == Phase.OniWin ? "つかまえた！\n鬼の勝ち" : "逃げ切り！\n逃げる役の勝ち";
+                    Shadowed(new Rect(0, u * 3, w, u * 15), result, big, iWon ? Color.yellow : new Color(0.6f, 0.8f, 1f));
+                    Shadowed(new Rect(0, u * 18, w, u * 5), iWon ? "あなたの勝ち" : "あなたの負け", mid, Color.white);
+                    Shadowed(new Rect(0, u * 82, w, u * 4), $"壁に入った回数: {wallHitCount}", mid, Color.white);
+                    if (IsHost)
+                    {
+                        if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "もう一度", button)) NewRound();
+                    }
+                    else Shadowed(new Rect(0, u * 88, w, u * 6), "鬼が「もう一度」を押すのを待っています", mid, Color.white);
+                    break;
+                }
+            }
+
+            if (Time.time < toastUntil && !string.IsNullOrEmpty(toast))
+                Shadowed(new Rect(0, u * 58, w, u * 6), toast, mid, Color.white);
+        }
+
+        void DrawLobby(float u, float w, string roleName, Color roleColor)
+        {
+            Shadowed(new Rect(0, u * 4, w, u * 6), $"あなたは {roleName}", mid, roleColor);
+            float y = u * 12;
+
+            if (IsHost)
+            {
+                Shadowed(new Rect(0, y, w, u * 5), $"このスマホのIP:  {localIp}", mid, Color.cyan);
+                Shadowed(new Rect(0, y + u * 5, w, u * 4), "逃げる役のスマホにこの番号を入力してもらってください", small, Color.white);
+                y += u * 11;
+            }
+            else if (net.PeerAddress == null)
+            {
+                Shadowed(new Rect(0, y, w, u * 5), "鬼のスマホに出ているIPを入力", mid, Color.white);
+                ipInput = GUI.TextField(new Rect(w * 0.1f, y + u * 6, w * 0.8f, u * 7), ipInput);
+                if (GUI.Button(new Rect(w * 0.3f, y + u * 15, w * 0.4f, u * 7), "接続", button))
+                {
+                    if (!net.SetPeer(ipInput)) ShowToast("IPアドレスの形がおかしいです");
+                }
+                return;
+            }
+
+            string Mark(bool ok) => ok ? "OK" : "…";
+            Shadowed(new Rect(0, y, w, u * 5), $"相手との接続 : {Mark(net.Connected)}", mid, Color.white);
+            Shadowed(new Rect(0, y + u * 5, w, u * 5), $"自分の迷路   : {(anchored ? "OK" : "スタートマーカーを読んでください")}", mid, Color.white);
+            Shadowed(new Rect(0, y + u * 10, w, u * 5), $"相手の迷路   : {Mark(remoteAnchored && net.Connected)}", mid, Color.white);
+
+            if (IsHost)
+            {
+                GUI.enabled = CanHostStart;
+                if (GUI.Button(new Rect(w * 0.25f, u * 80, w * 0.5f, u * 9), "スタート", button)) HostStart();
+                GUI.enabled = true;
+            }
+            else if (net.Connected) Shadowed(new Rect(0, u * 80, w, u * 6), "鬼がスタートするのを待っています", mid, Color.white);
+        }
+
+        void DrawPlaying(float u, float w, float h, string roleName, Color roleColor)
+        {
+            Shadowed(new Rect(0, u * 1, w, u * 8), FormatTime(timeLeft), big, timeLeft < 10f ? Color.red : Color.white);
+            Shadowed(new Rect(u * 2, u * 1, w, u * 4), roleName, small, roleColor);
+            if (!net.Connected) Shadowed(new Rect(0, u * 9, w, u * 4), "相手との通信が切れています", small, Color.red);
+            if (OverviewActive)
+                Shadowed(new Rect(0, u * 10, w, u * 5), $"俯瞰中  あと {overviewUntil - Time.time:0.0} 秒", mid, Color.cyan);
+
+            // アイテムボタン
+            float bw = w * 0.42f, bh = u * 8, by = h - u * 22;
+            GUI.enabled = CanUseHammer(out _);
+            if (GUI.Button(new Rect(w * 0.05f, by, bw, bh), $"ハンマー ×{hammers}\n壁を壊す", button)) UseHammer();
+            GUI.enabled = CanUseWall(out _);
+            if (GUI.Button(new Rect(w * 0.53f, by, bw, bh), $"壁 ×{wallItems}\n壁を作る", button)) UseWall();
+            GUI.enabled = true;
+
+            // 俯瞰マーカーの状態
+            var sb = new StringBuilder("俯瞰  ");
+            foreach (var label in overviewTargets.Values)
+            {
+                readyTime.TryGetValue("overview_" + label, out var ready);
+                sb.Append(Time.time >= ready ? $"[{label}] OK  " : $"[{label}] {Mathf.CeilToInt(ready - Time.time)}s  ");
+            }
+            Shadowed(new Rect(u * 2, h - u * 12, w, u * 4), sb.ToString(), small, Color.white);
+            Shadowed(new Rect(u * 2, h - u * 8, w, u * 4), $"壁に入った回数: {wallHitCount}", small, Color.white);
+        }
+
+        static void Shadowed(Rect r, string text, GUIStyle style, Color color)
+        {
+            style.normal.textColor = Color.black;
+            GUI.Label(new Rect(r.x + 2, r.y + 2, r.width, r.height), text, style);
+            style.normal.textColor = color;
+            GUI.Label(r, text, style);
+        }
+
+        static string FormatTime(float t)
+        {
+            t = Mathf.Max(0f, t);
+            int m = (int)(t / 60f);
+            float s = t - m * 60;
+            return $"{m}:{s:00.0}";
+        }
+
+        static AudioClip CreateBuzzerClip()
+        {
+            const int rate = 44100;
+            const float freq = 440f;
+            int len = rate / 2; // 0.5秒（ループ再生）
+            var data = new float[len];
+            for (int i = 0; i < len; i++)
+            {
+                float t = (float)i / rate;
+                float square = Mathf.Sin(2 * Mathf.PI * freq * t) >= 0 ? 1f : -1f;
+                float gate = (t % 0.25f) < 0.18f ? 1f : 0f; // ビッ、ビッ、と断続音
+                data[i] = square * gate * 0.25f;
+            }
+            var clip = AudioClip.Create("Buzzer", len, 1, rate, false);
+            clip.SetData(data, 0);
+            return clip;
+        }
+    }
+}

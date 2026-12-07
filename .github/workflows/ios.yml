@@ -1,0 +1,94 @@
+name: iOS build (unsigned IPA)
+
+# Vuforia は Unity エディタの Windows / Mac 版にしか対応していないため、
+# Unity のビルドから IPA 作成まで macOS ランナーで行う。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Assets/**', 'Packages/**', 'ProjectSettings/**', '.github/workflows/**']
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: Unity → Xcode → unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      # LFS（Vuforiaパッケージ）はキャッシュして、無料枠の転送量を節約する
+      - name: List LFS files
+        run: git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-assets-id
+      - uses: actions/cache@v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-assets-id') }}
+      - run: git lfs pull
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-iOS-mac-${{ hashFiles('Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-iOS-mac-
+
+      # Vuforia のライセンスキーはリポジトリに置かず、Secrets からビルド時だけ埋め込む
+      - name: Inject Vuforia license key
+        env:
+          VUFORIA_LICENSE_KEY: ${{ secrets.VUFORIA_LICENSE_KEY }}
+        run: |
+          if [ -z "$VUFORIA_LICENSE_KEY" ]; then
+            echo "::error::Secret VUFORIA_LICENSE_KEY が設定されていません"
+            exit 1
+          fi
+          perl -pi -e 's/^(\s*ufoLicenseKey:).*$/$1 $ENV{VUFORIA_LICENSE_KEY}/' Assets/Resources/VuforiaConfiguration.asset
+          grep -c "ufoLicenseKey: ." Assets/Resources/VuforiaConfiguration.asset
+
+      - uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          targetPlatform: iOS
+          buildName: InvisibleMaze
+          buildMethod: InvisibleMaze.EditorTools.CIBuild.BuildIOS
+          allowDirtyBuild: true
+          cacheUnityInstallationOnMac: true
+          # Unity Hub 4 は headless install に非対応のため 3.x を使う
+          unityHubVersionOnMac: 3.12.1
+
+      - name: Build app with Xcode (no code signing)
+        shell: bash   # pipefail を有効にして xcodebuild の失敗を拾う
+        run: |
+          PROJ=$(find build/iOS -maxdepth 3 -name "Unity-iPhone.xcodeproj" | head -1)
+          echo "project: $PROJ"
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tail -50
+
+      - name: Package IPA
+        run: |
+          APP=$(find dd/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP"
+          test -n "$APP"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry InvisibleMaze-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InvisibleMaze-unsigned-ipa
+          path: InvisibleMaze-unsigned.ipa
+          retention-days: 14
