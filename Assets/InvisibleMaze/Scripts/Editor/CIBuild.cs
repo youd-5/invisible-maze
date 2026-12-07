@@ -29,6 +29,8 @@ namespace InvisibleMaze.EditorTools
             PlayerSettings.defaultInterfaceOrientation = UIOrientation.Portrait;
             // Vuforia は iOS で「Render Over Native UI」が必須（カメラ映像の上にUnityの描画を重ねるため）
             PlayerSettings.preserveFramebufferAlpha = true;
+            // ビルド時間を短くする：IL2CPP の C++ を「ビルドの速さ優先」で書き出す（実行速度はほぼ変わらない）
+            PlayerSettings.SetIl2CppCodeGeneration(UnityEditor.Build.NamedBuildTarget.iOS, UnityEditor.Build.Il2CppCodeGeneration.OptimizeSize);
 
             string outPath = GetArg("-customBuildPath") ?? "build/iOS";
             Directory.CreateDirectory(outPath);
