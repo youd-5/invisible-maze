@@ -22,7 +22,7 @@ namespace InvisibleMaze
     /// </summary>
     public class InvisibleMazeGame : MonoBehaviour
     {
-        enum Role { None, Oni, Runner }
+        enum Role { None, Oni, Runner, Demo }
         enum Phase { Lobby = 0, Countdown = 1, Playing = 2, OniWin = 3, RunnerWin = 4 }
 
         struct WallEdit
@@ -121,7 +121,13 @@ namespace InvisibleMaze
         float toastUntil;
         AudioSource buzzer;
 
-        bool IsHost => role == Role.Oni;
+        // デモ（1人・通信なし）は、迷路を自分で決めるので鬼と同じ「ホスト」として扱う
+        bool IsHost => role == Role.Oni || role == Role.Demo;
+        bool IsDemo => role == Role.Demo;
+
+        // マーカー確認モード（タイトルから入る。全マーカーの読み取り状態を一覧表示）
+        bool markerCheck;
+        readonly List<(string label, ImageTargetBehaviour target)> allTargets = new List<(string, ImageTargetBehaviour)>();
         bool Ended => phase == Phase.OniWin || phase == Phase.RunnerWin;
         bool OverviewActive => phase == Phase.Playing && Time.time < overviewUntil;
         float PlayElapsed => phase == Phase.Playing ? timeLimit - timeLeft : 0f;
@@ -204,6 +210,14 @@ namespace InvisibleMaze
                     if (t != null) overviewTargets[t] = label;
                 }
             }
+
+            // マーカー確認モードで一覧表示する順番
+            allTargets.Clear();
+            allTargets.Add(("スタート", startTarget));
+            allTargets.Add(("RUNNER", runnerTarget));
+            foreach (var kv in overviewTargets) allTargets.Add(("俯瞰 " + kv.Value, kv.Key));
+            allTargets.Add(("ハンマー", hammerTarget));
+            allTargets.Add(("壁", wallItemTarget));
         }
 
         ImageTargetBehaviour CreateTarget(ObserverFactory factory, Texture2D tex, string targetName)
@@ -246,6 +260,12 @@ namespace InvisibleMaze
                 // 役を選び直したときに、相手が持っている古いラウンドの情報と混ざらないよう、番号は乱数から始める
                 round = Random.Range(1, 1000000);
                 NewRound(); // 鬼が最初の迷路を決める
+            }
+            if (IsDemo)
+            {
+                // デモは待機・カウントダウンなしで、すぐ遊べる状態にする（制限時間なし）
+                phase = Phase.Playing;
+                timeLeft = 0f;
             }
         }
 
@@ -340,7 +360,7 @@ namespace InvisibleMaze
         /// </summary>
         void TryCatchRunner(bool ignoreWalls = false)
         {
-            if (role != Role.Oni || phase != Phase.Playing) return;
+            if (!IsHost || phase != Phase.Playing) return;
             if (!ignoreWalls && mazeRoot != null && layout != null && runnerTarget != null)
             {
                 var marker = mazeRoot.InverseTransformPoint(runnerTarget.transform.position);
@@ -348,11 +368,21 @@ namespace InvisibleMaze
                 {
                     if (Time.time >= nextBlockedToastTime)
                     {
-                        ShowToast("壁の向こうにいるので捕まえられません", 1.5f);
+                        ShowToast(IsDemo ? "RUNNERマーカー：壁越しなので無効" : "壁の向こうにいるので捕まえられません", 1.5f);
                         nextBlockedToastTime = Time.time + 2f;
                     }
                     return;
                 }
+            }
+            if (IsDemo)
+            {
+                // デモでは勝敗にせず、読み取れたことだけ知らせる
+                if (Time.time >= nextBlockedToastTime)
+                {
+                    ShowToast("RUNNERマーカー：読み取りOK（鬼ならここで勝ち）", 1.5f);
+                    nextBlockedToastTime = Time.time + 2f;
+                }
+                return;
             }
             phase = Phase.OniWin; // 次の送信で逃げる役にも伝わる
             EndRoundLocal();
@@ -475,6 +505,7 @@ namespace InvisibleMaze
 
         void UpdateHostPhase()
         {
+            if (IsDemo) return; // デモには制限時間がない
             switch (phase)
             {
                 case Phase.Countdown:
@@ -816,12 +847,16 @@ namespace InvisibleMaze
             float w = Screen.width;
             float h = Screen.height;
 
+            if (markerCheck) { DrawMarkerCheck(u, w, h); return; }
+
             if (role == Role.None)
             {
-                Shadowed(new Rect(0, u * 15, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
-                Shadowed(new Rect(0, u * 32, w, u * 5), "役を選んでください", mid, Color.white);
-                if (GUI.Button(new Rect(w * 0.15f, u * 42, w * 0.7f, u * 10), "鬼", button)) ChooseRole(Role.Oni);
-                if (GUI.Button(new Rect(w * 0.15f, u * 56, w * 0.7f, u * 10), "逃げる役", button)) ChooseRole(Role.Runner);
+                Shadowed(new Rect(0, u * 12, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
+                Shadowed(new Rect(0, u * 27, w, u * 5), "役を選んでください", mid, Color.white);
+                if (GUI.Button(new Rect(w * 0.15f, u * 35, w * 0.7f, u * 10), "鬼", button)) ChooseRole(Role.Oni);
+                if (GUI.Button(new Rect(w * 0.15f, u * 48, w * 0.7f, u * 10), "逃げる役", button)) ChooseRole(Role.Runner);
+                if (GUI.Button(new Rect(w * 0.15f, u * 66, w * 0.7f, u * 8), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
+                if (GUI.Button(new Rect(w * 0.15f, u * 77, w * 0.7f, u * 8), "マーカー確認", button)) markerCheck = true;
                 return;
             }
 
@@ -836,8 +871,8 @@ namespace InvisibleMaze
                 Shadowed(new Rect(0, u * 40, w, u * 10), "壁の中！", big, Color.red);
             }
 
-            string roleName = IsHost ? "鬼" : "逃げる役";
-            Color roleColor = IsHost ? new Color(1f, 0.4f, 0.4f) : new Color(0.4f, 1f, 0.6f);
+            string roleName = IsDemo ? "デモ" : IsHost ? "鬼" : "逃げる役";
+            Color roleColor = IsDemo ? new Color(0.6f, 0.85f, 1f) : IsHost ? new Color(1f, 0.4f, 0.4f) : new Color(0.4f, 1f, 0.6f);
 
             switch (phase)
             {
@@ -945,6 +980,51 @@ namespace InvisibleMaze
             else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼がスタートするのを\n待っています", mid, Color.white);
         }
 
+        /// <summary>
+        /// マーカー確認モード：全マーカーの読み取り状態と、カメラからの距離を一覧表示する。
+        /// 距離が実際の距離と大きく違うときは、印刷サイズと Marker Width が合っていない。
+        /// </summary>
+        void DrawMarkerCheck(float u, float w, float h)
+        {
+            GUI.color = new Color(0f, 0f, 0f, 0.5f);
+            GUI.DrawTexture(new Rect(0, 0, w, u * 72), Texture2D.whiteTexture);
+            GUI.color = Color.white;
+
+            Shadowed(new Rect(0, u * 3, w, u * 6), "マーカー確認", mid, Color.white);
+            Shadowed(new Rect(w * 0.05f, u * 9, w * 0.9f, u * 4),
+                $"Vuforia: {(vuforiaStarted ? "起動済み" : "起動待ち")}   登録 {targetsCreated}/{targetsWanted}   印刷サイズ設定 {markerWidth * 100f:0}cm",
+                small, new Color(1f, 1f, 0.6f));
+
+            float y = u * 15, rowH = u * 6.5f, x0 = w * 0.06f;
+            foreach (var (label, target) in allTargets)
+            {
+                string state; Color col;
+                if (target == null) { state = "登録できていません"; col = Color.red; }
+                else
+                {
+                    var s = target.TargetStatus.Status;
+                    if (s == Status.TRACKED)
+                    {
+                        float d = Vector3.Distance(cam.transform.position, target.transform.position);
+                        state = $"読み取り中  {d:0.00}m";
+                        col = new Color(0.4f, 1f, 0.5f);
+                    }
+                    else if (s == Status.EXTENDED_TRACKED || s == Status.LIMITED) { state = "見失い中（位置は記憶）"; col = new Color(1f, 0.85f, 0.4f); }
+                    else { state = "—"; col = new Color(0.75f, 0.75f, 0.75f); }
+                }
+                Shadowed(new Rect(x0, y, w * 0.35f, rowH), label, statusStyle, Color.white);
+                Shadowed(new Rect(x0 + w * 0.3f, y, w * 0.64f, rowH), state, statusStyle, col);
+                y += rowH;
+            }
+            if (!string.IsNullOrEmpty(diagError))
+                Shadowed(new Rect(x0, y, w * 0.9f, u * 6), "エラー: " + diagError, diagStyle, Color.red);
+
+            Shadowed(new Rect(w * 0.05f, u * 74, w * 0.9f, u * 10),
+                "マーカーを1枚ずつカメラにかざしてください。\n「読み取り中」の距離が実際の距離と大きく違うときは、印刷サイズが設定と合っていません。",
+                diagStyle, Color.white);
+            if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ 戻る", button)) markerCheck = false;
+        }
+
         /// <summary>動かないときの原因を探すための情報（待機画面の下に小さく出す）</summary>
         void DrawDiagnostics(float u, float w)
         {
@@ -958,7 +1038,12 @@ namespace InvisibleMaze
 
         void DrawPlaying(float u, float w, float h, string roleName, Color roleColor)
         {
-            Shadowed(new Rect(0, u * 1, w, u * 8), FormatTime(timeLeft), big, timeLeft < 10f ? Color.red : Color.white);
+            if (IsDemo)
+            {
+                if (mazeRoot == null)
+                    Shadowed(new Rect(w * 0.05f, u * 9, w * 0.9f, u * 10), "スタートマーカーを映すと\n迷路が出ます", mid, Color.white);
+            }
+            else Shadowed(new Rect(0, u * 1, w, u * 8), FormatTime(timeLeft), big, timeLeft < 10f ? Color.red : Color.white);
             Shadowed(new Rect(u * 2, u * 1, w, u * 4), roleName, small, roleColor);
             bool confirming = Time.time < abortConfirmUntil;
             if (GUI.Button(new Rect(w * 0.76f, u * 1.5f, w * 0.2f, u * 5), confirming ? "本当に？" : "中断", smallButton))
@@ -966,7 +1051,7 @@ namespace InvisibleMaze
                 AbortPressed();
                 if (role == Role.None) return; // タイトルに戻ったので、この先は描かない
             }
-            if (!net.Connected) Shadowed(new Rect(0, u * 9, w, u * 4), "相手との通信が切れています", small, Color.red);
+            if (!IsDemo && !net.Connected) Shadowed(new Rect(0, u * 9, w, u * 4), "相手との通信が切れています", small, Color.red);
             if (OverviewActive)
                 Shadowed(new Rect(0, u * 10, w, u * 5), $"俯瞰中  あと {overviewUntil - Time.time:0.0} 秒", mid, Color.cyan);
 
