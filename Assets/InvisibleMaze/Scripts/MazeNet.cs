@@ -49,6 +49,13 @@ namespace InvisibleMaze
             return true;
         }
 
+        /// <summary>相手の指定を消す（逃げる役がIPアドレスを入力し直すとき）</summary>
+        public void ClearPeer()
+        {
+            peer = null;
+            LastReceiveTime = -999f;
+        }
+
         public void Send(string msg)
         {
             if (udp == null || peer == null) return;

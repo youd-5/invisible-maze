@@ -217,7 +217,46 @@ namespace InvisibleMaze
             role = r;
             net = new MazeNet(r == Role.Oni);
             localIp = MazeNet.LocalIPv4();
-            if (IsHost) NewRound(); // 鬼が最初の迷路を決める
+            if (IsHost)
+            {
+                // 役を選び直したときに、相手が持っている古いラウンドの情報と混ざらないよう、番号は乱数から始める
+                round = Random.Range(1, 1000000);
+                NewRound(); // 鬼が最初の迷路を決める
+            }
+        }
+
+        /// <summary>
+        /// 役の選択画面に戻る。通信を切り、迷路の形・アイテムなどを消す。
+        /// 迷路を置いた位置（スタートマーカーで決めた位置）は覚えておくので、読み直さなくてよい。
+        /// </summary>
+        void ReturnToTitle()
+        {
+            StopBuzzer();
+            net?.Dispose();
+            net = null;
+            role = Role.None;
+            phase = Phase.Lobby;
+            mazeSeed = 0;
+            round = 0;
+            timeLeft = 0f;
+            remoteAnchored = false;
+            ResetRoundLocal();
+            if (mazeRoot != null) Destroy(mazeRoot.gameObject);
+            mazeRoot = null;
+            layout = null;
+            builtSeed = 0;
+            overviewCam.enabled = false;
+            abortConfirmUntil = 0f;
+        }
+
+        float abortConfirmUntil;
+
+        /// <summary>プレイ中の「中断」。押し間違い防止のため、2秒以内に2回押したら中断する</summary>
+        void AbortPressed()
+        {
+            if (Time.time < abortConfirmUntil) { ReturnToTitle(); return; }
+            abortConfirmUntil = Time.time + 2f;
+            ShowToast("もう一度押すと中断して、役の選択に戻ります", 2f);
         }
 
         /// <summary>鬼：新しいラウンドを始める（迷路を作り直してロビーへ）</summary>
@@ -726,7 +765,7 @@ namespace InvisibleMaze
 
         // ================================================================
         // 画面表示
-        GUIStyle big, mid, small, button;
+        GUIStyle big, mid, small, button, smallButton;
 
         void OnGUI()
         {
@@ -737,11 +776,13 @@ namespace InvisibleMaze
                 mid = new GUIStyle(big);
                 small = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.UpperLeft };
                 button = new GUIStyle(GUI.skin.button);
+                smallButton = new GUIStyle(GUI.skin.button);
             }
             big.fontSize = (int)(u * 7);
             mid.fontSize = (int)(u * 3f);
             small.fontSize = (int)(u * 2.3f);
             button.fontSize = (int)(u * 3f);
+            smallButton.fontSize = (int)(u * 2.3f);
             GUI.skin.textField.fontSize = (int)(u * 3.5f);
             float w = Screen.width;
             float h = Screen.height;
@@ -789,9 +830,14 @@ namespace InvisibleMaze
                     Shadowed(new Rect(0, u * 82, w, u * 4), $"壁に入った回数: {wallHitCount}", mid, Color.white);
                     if (IsHost)
                     {
-                        if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "もう一度", button)) NewRound();
+                        if (GUI.Button(new Rect(w * 0.05f, u * 88, w * 0.43f, u * 8), "もう一度", button)) NewRound();
+                        if (GUI.Button(new Rect(w * 0.52f, u * 88, w * 0.43f, u * 8), "タイトルへ", button)) ReturnToTitle();
                     }
-                    else Shadowed(new Rect(0, u * 88, w, u * 6), "鬼が「もう一度」を押すのを待っています", mid, Color.white);
+                    else
+                    {
+                        Shadowed(new Rect(0, u * 76, w, u * 5), "鬼が「もう一度」を押すのを待っています", mid, Color.white);
+                        if (GUI.Button(new Rect(w * 0.3f, u * 88, w * 0.4f, u * 8), "タイトルへ", button)) ReturnToTitle();
+                    }
                     break;
                 }
             }
@@ -802,6 +848,16 @@ namespace InvisibleMaze
 
         void DrawLobby(float u, float w, string roleName, Color roleColor)
         {
+            if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) { ReturnToTitle(); return; }
+            if (!IsHost && net.PeerAddress != null &&
+                GUI.Button(new Rect(w * 0.52f, u * 92, w * 0.44f, u * 6), "IPを入力し直す", smallButton))
+            {
+                ipInput = net.PeerAddress;
+                net.ClearPeer();
+                remoteAnchored = false;
+                return;
+            }
+
             Shadowed(new Rect(0, u * 4, w, u * 6), $"あなたは {roleName}", mid, roleColor);
             float y = u * 12;
 
@@ -840,6 +896,12 @@ namespace InvisibleMaze
         {
             Shadowed(new Rect(0, u * 1, w, u * 8), FormatTime(timeLeft), big, timeLeft < 10f ? Color.red : Color.white);
             Shadowed(new Rect(u * 2, u * 1, w, u * 4), roleName, small, roleColor);
+            bool confirming = Time.time < abortConfirmUntil;
+            if (GUI.Button(new Rect(w * 0.76f, u * 1.5f, w * 0.2f, u * 5), confirming ? "本当に？" : "中断", smallButton))
+            {
+                AbortPressed();
+                if (role == Role.None) return; // タイトルに戻ったので、この先は描かない
+            }
             if (!net.Connected) Shadowed(new Rect(0, u * 9, w, u * 4), "相手との通信が切れています", small, Color.red);
             if (OverviewActive)
                 Shadowed(new Rect(0, u * 10, w, u * 5), $"俯瞰中  あと {overviewUntil - Time.time:0.0} 秒", mid, Color.cyan);
