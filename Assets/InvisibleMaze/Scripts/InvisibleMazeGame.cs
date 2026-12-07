@@ -48,7 +48,6 @@ namespace InvisibleMaze
         [Tooltip("一辺のマス数。5m÷5 = 通路幅1m")] public int cells = 5;
         [Tooltip("壁の厚み（メートル）")] public float wallThickness = 0.06f;
         [Tooltip("スタートマーカーの中心から迷路の入口までの距離（メートル）")] public float entranceGap = 0.15f;
-        [Tooltip("回り道を作るために追加で取り除く内側の壁の数")] public int extraOpenings = 4;
 
         [Header("スタート位置")]
         [Tooltip("スタートマーカーからこの距離（m）以上離れないとスタートできない")] public float minStartDistance = 3f;
@@ -98,7 +97,30 @@ namespace InvisibleMaze
         bool anchored;
         Vector3 anchorPos, anchorFwd;
         MazeLayout layout;
-        int builtSeed;
+        int builtSeed, builtCells;
+        float builtSize;
+
+        // ---- 迷路の設定（タイトルの「迷路の設定」で変える。鬼の設定が逃げる役にも使われる） ----
+        const float MinMazeSize = 3f, MaxMazeSize = 8f;
+        const int MinCells = 3, MaxCells = 8;
+        const float MinTimeLimit = 30f, MaxTimeLimit = 180f;
+        const string MazeSizePrefKey = "MazeSizeMeters", CellsPrefKey = "MazeCells", TimeLimitPrefKey = "TimeLimitSeconds";
+        bool mazeSettings;
+
+        void LoadMazeSettings()
+        {
+            mazeSize = Mathf.Clamp(PlayerPrefs.GetFloat(MazeSizePrefKey, mazeSize), MinMazeSize, MaxMazeSize);
+            cells = Mathf.Clamp(PlayerPrefs.GetInt(CellsPrefKey, cells), MinCells, MaxCells);
+            timeLimit = Mathf.Clamp(PlayerPrefs.GetFloat(TimeLimitPrefKey, timeLimit), MinTimeLimit, MaxTimeLimit);
+        }
+
+        void SaveMazeSettings()
+        {
+            PlayerPrefs.SetFloat(MazeSizePrefKey, mazeSize);
+            PlayerPrefs.SetInt(CellsPrefKey, cells);
+            PlayerPrefs.SetFloat(TimeLimitPrefKey, timeLimit);
+            PlayerPrefs.Save();
+        }
         int builtEditCount = -1;
         Transform mazeRoot, wallsRoot;
         readonly List<WallEdit> edits = new List<WallEdit>();
@@ -144,6 +166,7 @@ namespace InvisibleMaze
             cam = Camera.main;
             // マーカー確認画面で変えた大きさを覚えておく（iPadに表示する場合など）
             markerWidth = Mathf.Clamp(PlayerPrefs.GetFloat(MarkerWidthPrefKey, markerWidth), 0.03f, 0.6f);
+            LoadMazeSettings();
             buzzer = gameObject.AddComponent<AudioSource>();
             buzzer.clip = CreateBuzzerClip();
             buzzer.loop = true;
@@ -294,6 +317,7 @@ namespace InvisibleMaze
         // 役割の選択
         void ChooseRole(Role r)
         {
+            LoadMazeSettings(); // 前に逃げる役で鬼の設定に合わせていても、自分の設定に戻す
             role = r;
             net = new MazeNet(r == Role.Oni);
             RefreshLocalIp();
@@ -647,12 +671,23 @@ namespace InvisibleMaze
         }
 
         /// <summary>スタート地点（自分の角のマス）にいて、かつスタートマーカー（迷路の原点）から規定の距離以上離れているか</summary>
-        bool AtStartSpot(Vector2 p, bool oni) => InStartCell(p, oni) && p.magnitude >= minStartDistance;
+        bool AtStartSpot(Vector2 p, bool oni) => InStartCell(p, oni) && p.magnitude >= RequiredStartDistance(oni);
+
+        /// <summary>
+        /// スタートに必要な、スタートマーカーからの距離。普段は minStartDistance（3m）だが、
+        /// 小さい迷路で角のマスがそれより近いときは、角のマスで条件を満たせるよう短くする。
+        /// </summary>
+        float RequiredStartDistance(bool oni)
+        {
+            if (layout == null) return minStartDistance;
+            float corner = layout.CellCenter(StartCellFor(oni)).magnitude - layout.cellSize * 0.3f;
+            return Mathf.Max(0f, Mathf.Min(minStartDistance, corner));
+        }
 
         string StartSpotText(Vector2 p, bool oni)
         {
             if (AtStartSpot(p, oni)) return "OK";
-            if (InStartCell(p, oni)) return $"マーカーから{minStartDistance:0}m以上離れて";
+            if (InStartCell(p, oni)) return $"マーカーから{RequiredStartDistance(oni):0.0}m以上離れて";
             return $"{StartColorName(oni)}の丸へ（{StartCornerName(oni)}）";
         }
 
@@ -689,6 +724,10 @@ namespace InvisibleMaze
                   .Append(e.edge.x).Append(',').Append(e.edge.z).Append(',')
                   .Append(e.present ? 1 : 0).Append(',').Append(e.t.ToString("F2", Inv)).Append(';');
             }
+            // 迷路の設定（鬼が決めて、逃げる役が合わせる）
+            sb.Append('|').Append(mazeSize.ToString("F1", Inv))
+              .Append('|').Append(cells)
+              .Append('|').Append(timeLimit.ToString("F0", Inv));
             net.Send(sb.ToString());
         }
 
@@ -716,6 +755,13 @@ namespace InvisibleMaze
                         ResetRoundLocal();
                     }
                     mazeSeed = int.Parse(f[6], Inv);
+                    if (f.Length >= 14)
+                    {
+                        // 迷路の大きさ・マス数・制限時間も鬼の設定に合わせる（自分の保存済みの設定は変えない）
+                        mazeSize = Mathf.Clamp(ParseF(f[11]), MinMazeSize, MaxMazeSize);
+                        cells = Mathf.Clamp(int.TryParse(f[12], NumberStyles.Integer, Inv, out var c) ? c : cells, MinCells, MaxCells);
+                        timeLimit = Mathf.Clamp(ParseF(f[13]), MinTimeLimit, MaxTimeLimit);
+                    }
                     var newPhase = (Phase)int.Parse(f[8], Inv);
                     if (newPhase != phase && (newPhase == Phase.OniWin || newPhase == Phase.RunnerWin)) EndRoundLocal();
                     phase = newPhase;
@@ -752,16 +798,20 @@ namespace InvisibleMaze
         void EnsureMaze()
         {
             if (!anchored || mazeSeed == 0) return;
-            if (layout != null && builtSeed == mazeSeed && builtEditCount == edits.Count) return;
+            bool sameShape = builtSeed == mazeSeed && builtCells == cells && Mathf.Approximately(builtSize, mazeSize);
+            if (layout != null && sameShape && builtEditCount == edits.Count) return;
 
             // 両方のスマホで同じ結果になるよう、元の迷路に編集を「時刻→ID」の順で当てはめる
-            layout = new MazeLayout(Mathf.Max(2, cells), mazeSize, wallThickness, entranceGap, mazeSeed, extraOpenings);
+            // 回り道の数はマス数に合わせて決める（5×5なら4枚）
+            layout = new MazeLayout(Mathf.Max(2, cells), mazeSize, wallThickness, entranceGap, mazeSeed, Mathf.Max(1, cells - 1));
             foreach (var e in edits.OrderBy(e => e.t).ThenBy(e => e.id, System.StringComparer.Ordinal))
                 layout.SetWall(e.edge, e.present);
             layout.RebuildBoxes();
 
-            bool firstBuild = mazeRoot == null || builtSeed != mazeSeed;
+            bool firstBuild = mazeRoot == null || !sameShape;
             builtSeed = mazeSeed;
+            builtCells = cells;
+            builtSize = mazeSize;
             builtEditCount = edits.Count;
             if (firstBuild) BuildMazeObjects(); else BuildWalls();
         }
@@ -992,15 +1042,19 @@ namespace InvisibleMaze
             float h = Screen.height;
 
             if (markerCheck) { DrawMarkerCheck(u, w, h); return; }
+            if (mazeSettings) { DrawMazeSettings(u, w, h); return; }
 
             if (role == Role.None)
             {
-                Shadowed(new Rect(0, u * 12, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
-                Shadowed(new Rect(0, u * 27, w, u * 5), "役を選んでください", mid, Color.white);
-                if (GUI.Button(new Rect(w * 0.15f, u * 35, w * 0.7f, u * 10), "鬼", button)) ChooseRole(Role.Oni);
-                if (GUI.Button(new Rect(w * 0.15f, u * 48, w * 0.7f, u * 10), "逃げる役", button)) ChooseRole(Role.Runner);
-                if (GUI.Button(new Rect(w * 0.15f, u * 66, w * 0.7f, u * 8), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
-                if (GUI.Button(new Rect(w * 0.15f, u * 77, w * 0.7f, u * 8), "マーカー確認", button)) markerCheck = true;
+                Shadowed(new Rect(0, u * 10, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
+                Shadowed(new Rect(0, u * 24, w, u * 5), "役を選んでください", mid, Color.white);
+                if (GUI.Button(new Rect(w * 0.15f, u * 31, w * 0.7f, u * 9), "鬼", button)) ChooseRole(Role.Oni);
+                if (GUI.Button(new Rect(w * 0.15f, u * 43, w * 0.7f, u * 9), "逃げる役", button)) ChooseRole(Role.Runner);
+                if (GUI.Button(new Rect(w * 0.15f, u * 58, w * 0.7f, u * 7), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
+                if (GUI.Button(new Rect(w * 0.15f, u * 67, w * 0.7f, u * 7), "マーカー確認", button)) markerCheck = true;
+                if (GUI.Button(new Rect(w * 0.15f, u * 76, w * 0.7f, u * 7), "迷路の設定", button)) mazeSettings = true;
+                Shadowed(new Rect(0, u * 84, w, u * 4),
+                    $"迷路 {mazeSize:0}m・{cells}×{cells}マス・{timeLimit:0}秒（鬼の設定が使われます）", small, new Color(0.8f, 0.9f, 1f));
                 return;
             }
 
@@ -1187,6 +1241,46 @@ namespace InvisibleMaze
                 diagStyle, Color.white);
 
             if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ 戻る", button)) markerCheck = false;
+        }
+
+        /// <summary>迷路の設定画面：大きさ・マス数・制限時間を変える（保存され、鬼になったときに使われる）</summary>
+        void DrawMazeSettings(float u, float w, float h)
+        {
+            GUI.color = new Color(0f, 0f, 0f, 0.55f);
+            GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+            GUI.color = Color.white;
+            Shadowed(new Rect(0, u * 4, w, u * 6), "迷路の設定", mid, Color.white);
+
+            float x0 = w * 0.06f, y = u * 14, rowH = u * 11;
+            bool changed = false;
+
+            void Row(string label, string value, string sub, System.Action minus, System.Action plus)
+            {
+                Shadowed(new Rect(x0, y, w * 0.6f, u * 5), label, statusStyle, Color.white);
+                Shadowed(new Rect(x0, y + u * 4.5f, w * 0.6f, u * 5), value, mid, Color.cyan);
+                if (!string.IsNullOrEmpty(sub)) Shadowed(new Rect(x0, y + u * 8.5f, w * 0.6f, u * 3), sub, diagStyle, new Color(0.8f, 0.9f, 1f));
+                if (GUI.Button(new Rect(w * 0.62f, y + u * 2, w * 0.15f, u * 7), "－", button)) { minus(); changed = true; }
+                if (GUI.Button(new Rect(w * 0.80f, y + u * 2, w * 0.15f, u * 7), "＋", button)) { plus(); changed = true; }
+                y += rowH;
+            }
+
+            Row("迷路の大きさ", $"{mazeSize:0}m 四方", $"遊ぶ場所は {mazeSize + 0.5f:0.0}m 四方くらい必要",
+                () => mazeSize = Mathf.Max(MinMazeSize, mazeSize - 1f), () => mazeSize = Mathf.Min(MaxMazeSize, mazeSize + 1f));
+            Row("マス数", $"{cells} × {cells}", $"通路の幅 約{mazeSize / cells * 100f:0}cm",
+                () => cells = Mathf.Max(MinCells, cells - 1), () => cells = Mathf.Min(MaxCells, cells + 1));
+            Row("制限時間", $"{timeLimit:0}秒", "",
+                () => timeLimit = Mathf.Max(MinTimeLimit, timeLimit - 15f), () => timeLimit = Mathf.Min(MaxTimeLimit, timeLimit + 15f));
+            if (changed) SaveMazeSettings();
+
+            float corridor = mazeSize / cells;
+            string hint = corridor < 0.7f ? "通路が狭いので、壁にぶつかりやすくなります" :
+                          corridor > 1.3f ? "通路が広いので、簡単になります" : "おすすめの通路の幅です";
+            Shadowed(new Rect(w * 0.05f, u * 50, w * 0.9f, u * 5), hint, small, corridor < 0.7f || corridor > 1.3f ? new Color(1f, 0.8f, 0.4f) : new Color(0.5f, 1f, 0.6f));
+            Shadowed(new Rect(w * 0.05f, u * 57, w * 0.9f, u * 14),
+                "おすすめ：5m・5×5（通路1m）。簡単すぎたら、広さはそのままでマス数を6に。広い場所なら 6m・6×6。\n迷路を大きくしたら、制限時間も少し延ばすとバランスが取りやすいです。\n鬼ごっこでは、鬼のスマホの設定が逃げる役にも使われます。",
+                diagStyle, Color.white);
+
+            if (GUI.Button(new Rect(w * 0.25f, u * 86, w * 0.5f, u * 8), "◀ 戻る", button)) mazeSettings = false;
         }
 
         const string MarkerWidthPrefKey = "MarkerWidthMeters";
