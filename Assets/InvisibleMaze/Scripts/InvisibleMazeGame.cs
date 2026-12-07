@@ -49,8 +49,6 @@ namespace InvisibleMaze
         [Tooltip("壁の厚み（メートル）")] public float wallThickness = 0.06f;
         [Tooltip("スタートマーカーの中心から迷路の入口までの距離（メートル）")] public float entranceGap = 0.15f;
 
-        [Header("スタート位置")]
-        [Tooltip("スタートマーカーからこの距離（m）以上離れないとスタートできない")] public float minStartDistance = 3f;
         [Tooltip("0なら毎回ランダムな迷路。それ以外は固定の迷路（鬼側の設定が使われる）")] public int seed = 0;
 
         [Header("ルール")]
@@ -674,14 +672,17 @@ namespace InvisibleMaze
         bool AtStartSpot(Vector2 p, bool oni) => InStartCell(p, oni) && p.magnitude >= RequiredStartDistance(oni);
 
         /// <summary>
-        /// スタートに必要な、スタートマーカーからの距離。普段は minStartDistance（3m）だが、
-        /// 小さい迷路で角のマスがそれより近いときは、角のマスで条件を満たせるよう短くする。
+        /// スタートに必要な、スタートマーカーからの距離＝迷路の一辺の半分（m、小数点以下は切り上げ）。
+        /// 例：5m → 3m、6m → 3m、7m → 4m。
+        /// ただし小さい迷路で角のマスがそれより近いときは、角のマスで条件を満たせるよう短くする。
         /// </summary>
+        float BaseStartDistance => Mathf.Ceil(mazeSize * 0.5f);
+
         float RequiredStartDistance(bool oni)
         {
-            if (layout == null) return minStartDistance;
+            if (layout == null) return BaseStartDistance;
             float corner = layout.CellCenter(StartCellFor(oni)).magnitude - layout.cellSize * 0.3f;
-            return Mathf.Max(0f, Mathf.Min(minStartDistance, corner));
+            return Mathf.Max(0f, Mathf.Min(BaseStartDistance, corner));
         }
 
         string StartSpotText(Vector2 p, bool oni)
@@ -1264,7 +1265,7 @@ namespace InvisibleMaze
                 y += rowH;
             }
 
-            Row("迷路の大きさ", $"{mazeSize:0}m 四方", $"遊ぶ場所は {mazeSize + 0.5f:0.0}m 四方くらい必要",
+            Row("迷路の大きさ", $"{mazeSize:0}m 四方", $"場所は{mazeSize + 0.5f:0.0}m四方・スタートは{BaseStartDistance:0}m以上離れる",
                 () => mazeSize = Mathf.Max(MinMazeSize, mazeSize - 1f), () => mazeSize = Mathf.Min(MaxMazeSize, mazeSize + 1f));
             Row("マス数", $"{cells} × {cells}", $"通路の幅 約{mazeSize / cells * 100f:0}cm",
                 () => cells = Mathf.Max(MinCells, cells - 1), () => cells = Mathf.Min(MaxCells, cells + 1));
