@@ -138,6 +138,8 @@ namespace InvisibleMaze
         void Awake()
         {
             cam = Camera.main;
+            // マーカー確認画面で変えた大きさを覚えておく（iPadに表示する場合など）
+            markerWidth = Mathf.Clamp(PlayerPrefs.GetFloat(MarkerWidthPrefKey, markerWidth), 0.03f, 0.6f);
             buzzer = gameObject.AddComponent<AudioSource>();
             buzzer.clip = CreateBuzzerClip();
             buzzer.loop = true;
@@ -212,6 +214,25 @@ namespace InvisibleMaze
                 else if (!dpb.enabled) dpb.enabled = true;
             }
             catch (System.Exception e) { diagError = "DevicePose: " + e.Message; }
+
+            CreateAllTargets();
+        }
+
+        /// <summary>
+        /// 全マーカーを、今の大きさ（markerWidth）でVuforiaに登録し直す。
+        /// マーカー確認画面で大きさを変えたときにも呼ぶ。
+        /// </summary>
+        void CreateAllTargets()
+        {
+            // すでに登録してあるものは消す
+            foreach (var t in new[] { startTarget, runnerTarget, hammerTarget, wallItemTarget })
+                if (t != null) Destroy(t.gameObject);
+            foreach (var t in overviewTargets.Keys)
+                if (t != null) Destroy(t.gameObject);
+            overviewTargets.Clear();
+            lastStatus.Clear();
+            targetsCreated = targetsWanted = 0;
+            diagError = null;
 
             var factory = VuforiaBehaviour.Instance.ObserverFactory;
             startTarget = CreateTarget(factory, startMarker, "Start");
@@ -486,6 +507,14 @@ namespace InvisibleMaze
         void Update()
         {
             HandleDebugKeys();
+
+            // マーカーの大きさを変えたら、少し待ってから全マーカーを登録し直す（マーカー確認画面＝役を選ぶ前でも動かす）
+            if (pendingRecreate && vuforiaStarted && Time.time >= pendingRecreateTime)
+            {
+                pendingRecreate = false;
+                CreateAllTargets();
+            }
+
             if (role == Role.None) return;
 
             ReceivePackets();
@@ -1021,7 +1050,7 @@ namespace InvisibleMaze
 
             Shadowed(new Rect(0, u * 3, w, u * 6), "マーカー確認", mid, Color.white);
             Shadowed(new Rect(w * 0.05f, u * 9, w * 0.9f, u * 4),
-                $"Vuforia: {(vuforiaStarted ? "起動済み" : "起動待ち")}   登録 {targetsCreated}/{targetsWanted}   印刷サイズ設定 {markerWidth * 100f:0}cm",
+                $"Vuforia: {(vuforiaStarted ? "起動済み" : "起動待ち")}   登録 {targetsCreated}/{targetsWanted}",
                 small, new Color(1f, 1f, 0.6f));
 
             float y = u * 15, rowH = u * 6.5f, x0 = w * 0.06f;
@@ -1048,10 +1077,33 @@ namespace InvisibleMaze
             if (!string.IsNullOrEmpty(diagError))
                 Shadowed(new Rect(x0, y, w * 0.9f, u * 6), "エラー: " + diagError, diagStyle, Color.red);
 
-            Shadowed(new Rect(w * 0.05f, u * 74, w * 0.9f, u * 10),
-                "マーカーを1枚ずつカメラにかざしてください。\n「読み取り中」の距離が実際の距離と大きく違うときは、印刷サイズが設定と合っていません。",
+            // マーカーの大きさ（印刷した紙やiPadの画面に表示したマーカーの一辺を測って合わせる）
+            GUI.color = new Color(0f, 0f, 0f, 0.5f);
+            GUI.DrawTexture(new Rect(0, u * 73, w, u * 14), Texture2D.whiteTexture);
+            GUI.color = Color.white;
+            string sizeText = pendingRecreate ? $"マーカーの大きさ: {markerWidth * 100f:0}cm（反映中…）" : $"マーカーの大きさ: {markerWidth * 100f:0}cm";
+            Shadowed(new Rect(x0, u * 74, w * 0.6f, u * 6), sizeText, statusStyle, Color.cyan);
+            if (GUI.Button(new Rect(w * 0.64f, u * 74, w * 0.15f, u * 6), "－", button)) ChangeMarkerWidth(-0.01f);
+            if (GUI.Button(new Rect(w * 0.81f, u * 74, w * 0.15f, u * 6), "＋", button)) ChangeMarkerWidth(+0.01f);
+            Shadowed(new Rect(x0, u * 80.5f, w * 0.9f, u * 6.5f),
+                "マーカーの一辺を定規で測って合わせてください（iPadに表示する場合は特に）。距離が実際と大きく違うときは、大きさが合っていません。",
                 diagStyle, Color.white);
+
             if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ 戻る", button)) markerCheck = false;
+        }
+
+        const string MarkerWidthPrefKey = "MarkerWidthMeters";
+        bool pendingRecreate;
+        float pendingRecreateTime;
+
+        /// <summary>マーカーの大きさを変える。連打に備えて、押し終わってから少し待ってまとめて登録し直す</summary>
+        void ChangeMarkerWidth(float delta)
+        {
+            markerWidth = Mathf.Clamp(Mathf.Round((markerWidth + delta) * 100f) / 100f, 0.03f, 0.6f);
+            PlayerPrefs.SetFloat(MarkerWidthPrefKey, markerWidth);
+            PlayerPrefs.Save();
+            pendingRecreate = true;
+            pendingRecreateTime = Time.time + 0.7f;
         }
 
         /// <summary>動かないときの原因を探すための情報（待機画面の下に小さく出す）</summary>
