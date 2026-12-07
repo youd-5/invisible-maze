@@ -148,8 +148,15 @@ namespace InvisibleMaze
             cam.cullingMask &= ~(1 << overviewOnlyLayer); // ARカメラには俯瞰専用のものを映さない
             CreateOverviewCamera();
 
+            VuforiaApplication.Instance.OnVuforiaInitialized += err => vuforiaInitResult = err.ToString();
             VuforiaApplication.Instance.OnVuforiaStarted += OnVuforiaStarted;
         }
+
+        // --- 診断用（待機画面に表示して、動かないときの原因を探す） ---
+        string vuforiaInitResult = "待機中";
+        bool vuforiaStarted;
+        int targetsCreated, targetsWanted;
+        string diagError;
 
         void OnDestroy()
         {
@@ -173,9 +180,15 @@ namespace InvisibleMaze
 
         void OnVuforiaStarted()
         {
+            vuforiaStarted = true;
             // 歩き回ってもマーカーの位置を覚えておくためにデバイストラッキングを有効化
-            var dpb = VuforiaBehaviour.Instance.DevicePoseBehaviour;
-            if (dpb != null && !dpb.enabled) dpb.enabled = true;
+            try
+            {
+                var dpb = VuforiaBehaviour.Instance.DevicePoseBehaviour;
+                if (dpb == null) diagError = "DevicePoseBehaviour がありません";
+                else if (!dpb.enabled) dpb.enabled = true;
+            }
+            catch (System.Exception e) { diagError = "DevicePose: " + e.Message; }
 
             var factory = VuforiaBehaviour.Instance.ObserverFactory;
             startTarget = CreateTarget(factory, startMarker, "Start");
@@ -195,10 +208,21 @@ namespace InvisibleMaze
 
         ImageTargetBehaviour CreateTarget(ObserverFactory factory, Texture2D tex, string targetName)
         {
-            if (tex == null) { Debug.LogWarning($"[InvisibleMaze] {targetName} の画像が未設定です"); return null; }
-            var target = factory.CreateImageTarget(ToRGB24(tex), markerWidth, targetName);
-            target.OnTargetStatusChanged += OnTargetStatusChanged;
-            return target;
+            targetsWanted++;
+            if (tex == null) { diagError = $"{targetName} の画像が未設定"; return null; }
+            try
+            {
+                var target = factory.CreateImageTarget(ToRGB24(tex), markerWidth, targetName);
+                target.OnTargetStatusChanged += OnTargetStatusChanged;
+                targetsCreated++;
+                return target;
+            }
+            catch (System.Exception e)
+            {
+                diagError = $"{targetName}: {e.Message}";
+                Debug.LogException(e);
+                return null;
+            }
         }
 
         /// <summary>Vuforiaに渡せる形式（RGB24・読み取り可能）にコピーする</summary>
@@ -301,7 +325,8 @@ namespace InvisibleMaze
 
         void SetAnchor(Vector3 pos, Vector3 fwd)
         {
-            if (!anchored) ShowToast("迷路を置きました");
+            if (!anchored)
+                ShowToast(mazeSeed != 0 ? "迷路を置きました" : "位置を記録しました。鬼とつながると迷路が出ます");
             anchored = true;
             anchorPos = pos;
             anchorFwd = fwd;
@@ -849,6 +874,7 @@ namespace InvisibleMaze
         void DrawLobby(float u, float w, string roleName, Color roleColor)
         {
             if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) { ReturnToTitle(); return; }
+            DrawDiagnostics(u, w);
             if (!IsHost && net.PeerAddress != null &&
                 GUI.Button(new Rect(w * 0.52f, u * 92, w * 0.44f, u * 6), "IPを入力し直す", smallButton))
             {
@@ -890,6 +916,17 @@ namespace InvisibleMaze
                 GUI.enabled = true;
             }
             else if (net.Connected) Shadowed(new Rect(0, u * 80, w, u * 6), "鬼がスタートするのを待っています", mid, Color.white);
+        }
+
+        /// <summary>動かないときの原因を探すための情報（待機画面の下に小さく出す）</summary>
+        void DrawDiagnostics(float u, float w)
+        {
+            string start = startTarget != null ? startTarget.TargetStatus.Status.ToString() : "なし";
+            var sb = new StringBuilder();
+            sb.Append($"[診断] Vuforia初期化: {vuforiaInitResult} / 起動: {(vuforiaStarted ? "済" : "未")} / マーカー登録: {targetsCreated}/{targetsWanted}\n");
+            sb.Append($"スタートマーカー: {start} / 迷路の種: {(mazeSeed != 0 ? "あり" : "なし")} / 迷路: {(mazeRoot != null ? "表示中" : "なし")}");
+            if (!string.IsNullOrEmpty(diagError)) sb.Append($"\nエラー: {diagError}");
+            Shadowed(new Rect(u * 1.5f, u * 66, w - u * 3f, u * 12), sb.ToString(), small, new Color(1f, 1f, 0.6f));
         }
 
         void DrawPlaying(float u, float w, float h, string roleName, Color roleColor)

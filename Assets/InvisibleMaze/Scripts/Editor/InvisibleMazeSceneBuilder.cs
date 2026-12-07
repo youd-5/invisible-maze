@@ -77,9 +77,11 @@ namespace InvisibleMaze.EditorTools
         static VuforiaBehaviour CreateARCamera()
         {
             // Vuforia のメニューから AR Camera を作る（失敗したら手動で組み立てる）
-            EditorApplication.ExecuteMenuItem("GameObject/Vuforia Engine/AR Camera");
+            bool menuOk = EditorApplication.ExecuteMenuItem("GameObject/Vuforia Engine/AR Camera");
             var vb = Object.FindFirstObjectByType<VuforiaBehaviour>();
+            Debug.Log($"[InvisibleMaze] AR Camera menu={menuOk} found={(vb != null)}");
             if (vb != null) return vb;
+            Debug.LogWarning("[InvisibleMaze] AR Camera をメニューから作れなかったので、手動で組み立てます");
 
             var go = new GameObject("ARCamera");
             var cam = go.AddComponent<Camera>();
