@@ -23,7 +23,8 @@ namespace InvisibleMaze
     public class InvisibleMazeGame : MonoBehaviour
     {
         enum Role { None, Oni, Runner, Demo }
-        enum Phase { Lobby = 0, Countdown = 1, Playing = 2, OniWin = 3, RunnerWin = 4 }
+        // Lobby＝画面1（迷路の確認と接続） → Positioning＝画面2（スタート地点へ移動。迷路は隠す） → Countdown → Playing
+        enum Phase { Lobby = 0, Countdown = 1, Playing = 2, OniWin = 3, RunnerWin = 4, Positioning = 5 }
 
         struct WallEdit
         {
@@ -99,8 +100,8 @@ namespace InvisibleMaze
         float builtSize;
 
         // ---- 迷路の設定（タイトルの「迷路の設定」で変える。鬼の設定が逃げる役にも使われる） ----
-        const float MinMazeSize = 3f, MaxMazeSize = 8f;
-        const int MinCells = 3, MaxCells = 8;
+        const float MinMazeSize = 5f, MaxMazeSize = 10f;
+        const int MinCells = 5, MaxCells = 10;
         const float MinTimeLimit = 30f, MaxTimeLimit = 180f;
         const string MazeSizePrefKey = "MazeSizeMeters", CellsPrefKey = "MazeCells", TimeLimitPrefKey = "TimeLimitSeconds";
         bool mazeSettings;
@@ -387,6 +388,9 @@ namespace InvisibleMaze
             overviewUntil = 0f;
             readyTime.Clear();
             builtEditCount = -1;
+            passThrough = false;
+            passThroughCount = 0;
+            aiming = Aim.None;
             StopBuzzer();
         }
 
@@ -426,6 +430,7 @@ namespace InvisibleMaze
         void TryCatchRunner(bool ignoreWalls = false)
         {
             if (!IsHost || phase != Phase.Playing) return;
+            if (passThrough) return; // すり抜けて元のマスに戻るまでは捕まえられない
             if (!ignoreWalls && mazeRoot != null && layout != null && runnerTarget != null)
             {
                 var marker = mazeRoot.InverseTransformPoint(runnerTarget.transform.position);
@@ -533,7 +538,7 @@ namespace InvisibleMaze
         /// <summary>1回目のタップ：照準を出す</summary>
         void StartAiming(Aim kind)
         {
-            if (phase != Phase.Playing || mazeRoot == null) return;
+            if (phase != Phase.Playing || mazeRoot == null || passThrough) return;
             if ((kind == Aim.Hammer ? hammers : wallItems) <= 0) return;
             aiming = kind;
         }
@@ -601,10 +606,20 @@ namespace InvisibleMaze
 
             remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
 
-            // スタート地点の丸は、待機中とカウントダウン中だけ見せる（デモでは出さない）
-            bool showSpots = !IsDemo && (phase == Phase.Lobby || phase == Phase.Countdown);
+            // スタート地点の丸は、画面2（移動中）とカウントダウン中だけ見せる（デモでは出さない）
+            bool showSpots = !IsDemo && (phase == Phase.Positioning || phase == Phase.Countdown);
             if (startSpotOni != null) startSpotOni.enabled = showSpots;
             if (startSpotRunner != null) startSpotRunner.enabled = showSpots;
+            // 画面2（スタート地点へ移動）の間は迷路の壁を隠す。「スタート」を押すと出てくる
+            if (wallsRoot != null) wallsRoot.gameObject.SetActive(phase != Phase.Positioning);
+
+            UpdateRemoteAvatar();
+
+            // すり抜けの判定（プレイ開始の瞬間に、今いるマスを覚える）
+            if (phase == Phase.Playing && prevPhase != Phase.Playing) InitCellTracking();
+            prevPhase = phase;
+            if (phase == Phase.Playing && mazeRoot != null) UpdatePassThrough();
+            else passThrough = false;
 
             UpdatePreview();
             UpdateOverview();
@@ -646,10 +661,23 @@ namespace InvisibleMaze
             StopBuzzer();
         }
 
-        bool CanHostStart => anchored && mazeRoot != null &&
-                             (allowSoloStart ||
-                              (remoteAnchored && net.Connected &&
-                               AtStartSpot(PlayerLocalXZ(), oni: true) && AtStartSpot(remotePos, oni: false)));
+        /// <summary>画面1 → 画面2：2人とも迷路を置き、つながっていれば「次へ」を押せる</summary>
+        bool CanGoPositioning => anchored && mazeRoot != null && (allowSoloStart || (remoteAnchored && net.Connected));
+
+        /// <summary>画面2 → スタート：2人とも自分のスタート地点に着いていれば「スタート」を押せる</summary>
+        bool CanHostStart => CanGoPositioning &&
+                             (allowSoloStart || (AtStartSpot(PlayerLocalXZ(), oni: true) && AtStartSpot(remotePos, oni: false)));
+
+        void HostGoPositioning()
+        {
+            if (!CanGoPositioning || phase != Phase.Lobby) return;
+            phase = Phase.Positioning; // 次の送信で逃げる役も画面2へ
+        }
+
+        void HostBackToSetup()
+        {
+            if (phase == Phase.Positioning) phase = Phase.Lobby;
+        }
 
         // ---- スタート位置：鬼と逃げる役は、迷路の対角の角からスタートする ----
         // 鬼＝右手前の角（スタートマーカーから見て右・手前）、逃げる役＝左奥の角
@@ -694,7 +722,7 @@ namespace InvisibleMaze
 
         void HostStart()
         {
-            if (!CanHostStart || phase != Phase.Lobby) return;
+            if (!CanHostStart || phase != Phase.Positioning) return;
             phase = Phase.Countdown;
             phaseEnd = Time.time + countdown;
         }
@@ -841,6 +869,8 @@ namespace InvisibleMaze
             myIcon = CreateIcon("Me", meMat);
             remoteIcon = CreateIcon("Remote", IsHost ? runnerMat : oniMat);
 
+            CreateRemoteAvatar();
+
             // スタート地点の目印（待機中だけARで見える床の丸）：鬼＝赤、逃げる役＝緑
             float spot = layout.cellSize * 0.7f;
             var co = layout.CellCenter(StartCellFor(true));
@@ -894,6 +924,99 @@ namespace InvisibleMaze
         }
 
         // ================================================================
+        // ================================================================
+        // すり抜けの判定
+        // 「壁に入る前にいたマス」と「壁から出たあとのマス」を比べ、壁を越えて別の側に出ていたら
+        // すり抜けとみなす。元のマスに戻るまで、画面を暗くし、アイテムや捕まえる操作を止める。
+        // 迷路の外は「外」という1つの場所として扱い、入口（手前左のマス）とだけ行き来できる。
+
+        static readonly Vector2Int OutsideCell = new Vector2Int(-1, -1);
+        Vector2Int lastCell;
+        bool passThrough;
+        Vector2Int returnCell;
+        int passThroughCount;
+        Phase prevPhase = Phase.Lobby;
+
+        Vector2Int RegionOf(Vector2 p) => layout.Contains(p) ? layout.CellOf(p) : OutsideCell;
+
+        void InitCellTracking()
+        {
+            if (layout == null || mazeRoot == null) return;
+            lastCell = RegionOf(PlayerLocalXZ());
+            passThrough = false;
+        }
+
+        /// <summary>壁を通らずに a から b へ行けるか（遠回りせずに＝最短の歩数で行けるか）</summary>
+        bool IsLegalMove(Vector2Int a, Vector2Int b)
+        {
+            if (a == b) return true;
+            if (a == OutsideCell) return b == Vector2Int.zero || IsLegalMove(Vector2Int.zero, b) && Manhattan(Vector2Int.zero, b) <= 1;
+            if (b == OutsideCell) return a == Vector2Int.zero;
+            var path = layout.FindPath(a, b);
+            return path.Count > 0 && path.Count - 1 == Manhattan(a, b);
+        }
+
+        static int Manhattan(Vector2Int a, Vector2Int b) => Mathf.Abs(a.x - b.x) + Mathf.Abs(a.y - b.y);
+
+        void UpdatePassThrough()
+        {
+            var p = PlayerLocalXZ();
+            var region = RegionOf(p);
+
+            if (passThrough)
+            {
+                if (region == returnCell && !insideWall)
+                {
+                    passThrough = false;
+                    ShowToast("元のマスに戻りました");
+                }
+                return;
+            }
+
+            if (insideWall || region == lastCell) return;
+            if (IsLegalMove(lastCell, region))
+            {
+                lastCell = region;
+                return;
+            }
+            // 壁を越えて反対側に出た
+            passThrough = true;
+            returnCell = lastCell;
+            passThroughCount++;
+            aiming = Aim.None;
+        }
+
+        /// <summary>すり抜けたときに戻る場所（迷路の外なら入口の前）</summary>
+        Vector2 ReturnPoint =>
+            returnCell == OutsideCell
+                ? layout.CellCenter(Vector2Int.zero) - new Vector2(0f, layout.cellSize)
+                : layout.CellCenter(returnCell);
+
+        // ================================================================
+        // 相手のアバター（ARで見える人型。迷路の壁の向こうにいると壁に隠れて見えない）
+        Transform remoteAvatar;
+
+        void CreateRemoteAvatar()
+        {
+            remoteAvatar = new GameObject("RemoteAvatar").transform;
+            remoteAvatar.SetParent(mazeRoot, false);
+            var mat = IsHost ? runnerMat : oniMat;
+            AddBlock(remoteAvatar, "Body", PrimitiveType.Capsule, mazeLayer, mat, new Vector3(0, 0.75f, 0), new Vector3(0.38f, 0.65f, 0.38f));
+            AddBlock(remoteAvatar, "Head", PrimitiveType.Sphere, mazeLayer, mat, new Vector3(0, 1.58f, 0), Vector3.one * 0.28f);
+            AddBlock(remoteAvatar, "Nose", PrimitiveType.Cube, mazeLayer, mat, new Vector3(0, 1.58f, 0.16f), new Vector3(0.08f, 0.08f, 0.1f));
+            remoteAvatar.gameObject.SetActive(false);
+        }
+
+        void UpdateRemoteAvatar()
+        {
+            if (remoteAvatar == null) return;
+            bool show = !IsDemo && net != null && net.Connected && remoteAnchored;
+            remoteAvatar.gameObject.SetActive(show);
+            if (!show) return;
+            remoteAvatar.localPosition = new Vector3(remotePosSmooth.x, 0f, remotePosSmooth.y);
+            remoteAvatar.localRotation = Quaternion.Euler(0f, remoteYaw, 0f);
+        }
+
         void UpdateWallCheck()
         {
             bool nowInside = layout.IsInsideWall(PlayerLocalXZ(), playerRadius);
@@ -1076,6 +1199,7 @@ namespace InvisibleMaze
             switch (phase)
             {
                 case Phase.Lobby: DrawLobby(u, w, roleName, roleColor); break;
+                case Phase.Positioning: DrawPositioning(u, w, h, roleName, roleColor); break;
 
                 case Phase.Countdown:
                     Shadowed(new Rect(0, u * 30, w, u * 20), Mathf.CeilToInt(Mathf.Max(timeLeft, 0.01f)).ToString(), big, Color.white);
@@ -1151,24 +1275,36 @@ namespace InvisibleMaze
                 y += u * 7;
             }
 
-            // 準備の状態（3行）。折り返さないよう短い文言で、1行ずつ間をあけて表示する
+            // ---- 画面1：迷路の確認と接続（迷路は見えている。障害物がないか確かめる） ----
             bool connected = net.Connected;
             string myMaze = mazeRoot != null ? "OK"
                           : anchored ? "位置OK・鬼とつながると表示"
                           : "スタートマーカーを映して";
-            // スタート地点：鬼＝右手前の角（赤い丸）、逃げる役＝左奥の角（緑の丸）
-            bool meOni = IsHost;
             bool remoteReady = remoteAnchored && connected;
-            string myPos = mazeRoot != null ? StartSpotText(PlayerLocalXZ(), meOni) : "迷路を置いてから";
-            string remotePosText = remoteReady ? (AtStartSpot(remotePos, !meOni) ? "OK" : "移動中") : "待っています";
-            var rows = new (string label, string value, bool ok)[]
+            Shadowed(new Rect(0, y, w, u * 5), "1. 迷路の確認と接続", mid, Color.white);
+            y += u * 6;
+            DrawStatusRows(u, w, ref y, new (string, string, bool)[]
             {
                 ("相手との接続", connected ? "OK" : "待っています", connected),
                 ("自分の迷路",   myMaze, mazeRoot != null),
                 ("相手の迷路",   remoteReady ? "OK" : "待っています", remoteReady),
-                ("自分の位置",   myPos, mazeRoot != null && AtStartSpot(PlayerLocalXZ(), meOni)),
-                ("相手の位置",   remotePosText, remoteReady && AtStartSpot(remotePos, !meOni)),
-            };
+            });
+            if (mazeRoot != null)
+                Shadowed(new Rect(w * 0.05f, y + u * 1, w * 0.9f, u * 8),
+                    "迷路が出る範囲に、机や柱などの障害物がないか確かめてください", diagStyle, new Color(0.8f, 0.9f, 1f));
+
+            if (IsHost)
+            {
+                GUI.enabled = CanGoPositioning;
+                if (GUI.Button(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "次へ（スタート地点へ）", button)) HostGoPositioning();
+                GUI.enabled = true;
+            }
+            else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼が「次へ」を押すのを\n待っています", mid, Color.white);
+        }
+
+        /// <summary>状態の一覧（項目名と状態を左右に並べ、OKは緑・待ちはオレンジ）</summary>
+        void DrawStatusRows(float u, float w, ref float y, (string label, string value, bool ok)[] rows)
+        {
             float x0 = w * 0.06f, rowH = u * 6.5f;
             GUI.color = new Color(0f, 0f, 0f, 0.45f);
             GUI.DrawTexture(new Rect(w * 0.03f, y - u * 1, w * 0.94f, rowH * rows.Length + u * 2), Texture2D.whiteTexture);
@@ -1180,14 +1316,75 @@ namespace InvisibleMaze
                 Shadowed(new Rect(x0 + w * 0.36f, ry, w * 0.58f, rowH), rows[i].value, statusStyle,
                     rows[i].ok ? new Color(0.4f, 1f, 0.5f) : new Color(1f, 0.75f, 0.3f));
             }
+            y += rowH * rows.Length + u * 2;
+        }
+
+        /// <summary>
+        /// 画面2：スタート地点へ移動（迷路は隠し、床の丸と矢印で案内する）。
+        /// 鬼＝右手前の角（赤い丸）、逃げる役＝左奥の角（緑の丸）。2人とも着いたら鬼が「スタート」→ 迷路が出る。
+        /// </summary>
+        void DrawPositioning(float u, float w, float h, string roleName, Color roleColor)
+        {
+            bool meOni = IsHost;
+            bool connected = net.Connected;
+            Shadowed(new Rect(0, u * 4, w, u * 6), $"あなたは {roleName}", mid, roleColor);
+            Shadowed(new Rect(0, u * 11, w, u * 5), "2. スタート地点へ移動", mid, Color.white);
+            Shadowed(new Rect(w * 0.05f, u * 16, w * 0.9f, u * 8),
+                $"迷路は隠しています。床の{StartColorName(meOni)}い丸（{StartCornerName(meOni)}）へ移動してください",
+                diagStyle, new Color(0.8f, 0.9f, 1f));
+
+            float y = u * 25;
+            bool meAt = mazeRoot != null && AtStartSpot(PlayerLocalXZ(), meOni);
+            bool remoteAt = remoteAnchored && connected && AtStartSpot(remotePos, !meOni);
+            DrawStatusRows(u, w, ref y, new (string, string, bool)[]
+            {
+                ("自分の位置", mazeRoot != null ? StartSpotText(PlayerLocalXZ(), meOni) : "迷路がありません", meAt),
+                ("相手の位置", connected ? (remoteAt ? "OK" : "移動中") : "通信が切れています", remoteAt),
+            });
+
+            // 自分のスタート地点への矢印（着いたら出さない）
+            if (mazeRoot != null && !meAt)
+            {
+                var target = layout.CellCenter(StartCellFor(meOni));
+                DrawGuideArrow(u, w, h, target, meOni ? new Color(1f, 0.4f, 0.4f) : new Color(0.4f, 1f, 0.6f));
+            }
 
             if (IsHost)
             {
                 GUI.enabled = CanHostStart;
-                if (GUI.Button(new Rect(w * 0.25f, u * 81, w * 0.5f, u * 9), "スタート", button)) HostStart();
+                if (GUI.Button(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "スタート（迷路が出ます）", button)) HostStart();
                 GUI.enabled = true;
+                if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 迷路の確認に戻る", smallButton)) HostBackToSetup();
             }
-            else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼がスタートするのを\n待っています", mid, Color.white);
+            else
+            {
+                if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼がスタートするのを\n待っています", mid, Color.white);
+                if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) ReturnToTitle();
+            }
+        }
+
+        /// <summary>
+        /// 迷路の中の地点（XZ）へ向かう矢印を、画面の中央付近に出す。
+        /// 矢印が上を向いていれば「まっすぐ前」。距離も表示する。
+        /// </summary>
+        void DrawGuideArrow(float u, float w, float h, Vector2 targetLocal, Color color)
+        {
+            var me = PlayerLocalXZ();
+            var toTarget = targetLocal - me;
+            float dist = toTarget.magnitude;
+            var f = mazeRoot.InverseTransformDirection(cam.transform.forward);
+            float facing = Mathf.Atan2(f.x, f.z) * Mathf.Rad2Deg;
+            float toward = Mathf.Atan2(toTarget.x, toTarget.y) * Mathf.Rad2Deg;
+            float angle = Mathf.DeltaAngle(facing, toward); // 右回りが正
+
+            var pivot = new Vector2(w * 0.5f, h * 0.58f);
+            float size = u * 12f;
+            var prevMatrix = GUI.matrix;
+            GUIUtility.RotateAroundPivot(angle, pivot);
+            var arrowStyle = new GUIStyle(big) { fontSize = (int)size };
+            Shadowed(new Rect(pivot.x - size, pivot.y - size, size * 2, size * 2), "▲", arrowStyle, color);
+            GUI.matrix = prevMatrix;
+            Shadowed(new Rect(0, pivot.y + size * 0.9f, w, u * 6), $"あと {dist:0.0}m", mid, Color.white);
         }
 
         /// <summary>
@@ -1368,7 +1565,19 @@ namespace InvisibleMaze
                 sb.Append(Time.time >= ready ? $"[{label}] OK  " : $"[{label}] {Mathf.CeilToInt(ready - Time.time)}s  ");
             }
             Shadowed(new Rect(u * 2, h - u * 12, w, u * 4), sb.ToString(), small, Color.white);
-            Shadowed(new Rect(u * 2, h - u * 8, w, u * 4), $"壁に入った回数: {wallHitCount}", small, Color.white);
+            Shadowed(new Rect(u * 2, h - u * 8, w, u * 4), $"壁に入った回数: {wallHitCount}   すり抜け: {passThroughCount}", small, Color.white);
+
+            // すり抜けたら、元のマスに戻るまで画面を暗くして案内する（アイテム・捕まえる操作は止める）
+            if (passThrough && layout != null)
+            {
+                GUI.color = new Color(0f, 0f, 0f, 0.8f);
+                GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+                GUI.color = Color.white;
+                Shadowed(new Rect(w * 0.05f, u * 22, w * 0.9f, u * 14),
+                    returnCell == OutsideCell ? "壁をすり抜けました\n入口の外に戻ってください" : "壁をすり抜けました\n元のマスに戻ってください",
+                    mid, new Color(1f, 0.6f, 0.5f));
+                DrawGuideArrow(u, w, h, ReturnPoint, new Color(1f, 0.9f, 0.3f));
+            }
         }
 
         Texture2D reticleTex;

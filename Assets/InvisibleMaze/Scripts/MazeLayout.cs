@@ -59,6 +59,12 @@ namespace InvisibleMaze
 
         public Vector2 CellCenter(Vector2Int c) => CellCenter(c.x, c.y);
 
+        /// <summary>位置(XZ)が迷路の範囲の中か</summary>
+        public bool Contains(Vector2 p)
+        {
+            return p.x >= origin.x && p.x < origin.x + Width && p.y >= origin.y && p.y < origin.y + Width;
+        }
+
         /// <summary>位置(XZ)がどのセルにあるか（迷路の外なら一番近いセル）</summary>
         public Vector2Int CellOf(Vector2 p)
         {
