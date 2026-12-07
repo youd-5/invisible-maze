@@ -22,7 +22,7 @@ namespace InvisibleMaze
     /// </summary>
     public class InvisibleMazeGame : MonoBehaviour
     {
-        enum Role { None, Oni, Runner, Demo }
+        enum Role { None, Oni, Runner, Demo, Placer }
         // Lobby＝画面1（迷路の確認と接続） → Positioning＝画面2（スタート地点へ移動。迷路は隠す） → Countdown → Playing
         enum Phase { Lobby = 0, Countdown = 1, Playing = 2, OniWin = 3, RunnerWin = 4, Positioning = 5 }
 
@@ -157,8 +157,10 @@ namespace InvisibleMaze
         AudioSource buzzer;
 
         // デモ（1人・通信なし）は、迷路を自分で決めるので鬼と同じ「ホスト」として扱う
-        bool IsHost => role == Role.Oni || role == Role.Demo;
+        // 配置係（マーカーを置く人）も、迷路の範囲を出すために自分で迷路を作るので「ホスト」扱い（通信はしない）
+        bool IsHost => role == Role.Oni || role == Role.Demo || role == Role.Placer;
         bool IsDemo => role == Role.Demo;
+        bool IsPlacer => role == Role.Placer;
 
         // マーカー確認モード（タイトルから入る。全マーカーの読み取り状態を一覧表示）
         bool markerCheck;
@@ -737,11 +739,12 @@ namespace InvisibleMaze
             remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
 
             // スタート地点の丸は、画面2（移動中）とカウントダウン中だけ見せる（デモでは出さない）
-            bool showSpots = !IsDemo && (phase == Phase.Positioning || phase == Phase.Countdown);
+            bool showSpots = IsPlacer || (!IsDemo && (phase == Phase.Positioning || phase == Phase.Countdown));
             if (startSpotOni != null) startSpotOni.enabled = showSpots;
             if (startSpotRunner != null) startSpotRunner.enabled = showSpots;
             // 画面2（スタート地点へ移動）の間は迷路の壁を隠す。「スタート」を押すと出てくる
-            if (wallsRoot != null) wallsRoot.gameObject.SetActive(phase != Phase.Positioning);
+            // 配置係には壁を見せない（壁は本番で毎回ランダムに変わるので、範囲とマスの線だけ見せる）
+            if (wallsRoot != null) wallsRoot.gameObject.SetActive(phase != Phase.Positioning && !IsPlacer);
 
             UpdateRemoteAvatar();
 
@@ -772,7 +775,7 @@ namespace InvisibleMaze
 
         void UpdateHostPhase()
         {
-            if (IsDemo) return; // デモには制限時間がない
+            if (IsDemo || IsPlacer) return; // デモ・配置係には制限時間がない
             switch (phase)
             {
                 case Phase.Countdown:
@@ -1033,6 +1036,7 @@ namespace InvisibleMaze
             remoteIcon = CreateIcon("Remote", IsHost ? runnerMat : oniMat);
 
             CreateRemoteAvatar();
+            if (IsPlacer) CreatePlacerGrid();
 
             // スタート地点の目印（待機中だけARで見える床の丸）：鬼＝赤、逃げる役＝緑
             float spot = layout.cellSize * 0.7f;
@@ -1347,15 +1351,17 @@ namespace InvisibleMaze
                 Shadowed(new Rect(0, u * 24, w, u * 5), "役を選んでください", mid, Color.white);
                 if (Btn(new Rect(w * 0.15f, u * 31, w * 0.7f, u * 9), "鬼", button)) ChooseRole(Role.Oni);
                 if (Btn(new Rect(w * 0.15f, u * 43, w * 0.7f, u * 9), "逃げる役", button)) ChooseRole(Role.Runner);
-                if (Btn(new Rect(w * 0.15f, u * 58, w * 0.7f, u * 7), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
-                if (Btn(new Rect(w * 0.15f, u * 67, w * 0.7f, u * 7), "マーカー確認", button)) markerCheck = true;
-                if (Btn(new Rect(w * 0.15f, u * 76, w * 0.7f, u * 7), "迷路の設定", button)) mazeSettings = true;
-                Shadowed(new Rect(0, u * 84, w, u * 4),
+                if (Btn(new Rect(w * 0.15f, u * 56, w * 0.7f, u * 6.5f), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
+                if (Btn(new Rect(w * 0.15f, u * 64, w * 0.7f, u * 6.5f), "配置係（マーカーを置く人）", button)) ChooseRole(Role.Placer);
+                if (Btn(new Rect(w * 0.15f, u * 72, w * 0.7f, u * 6.5f), "マーカー確認", button)) markerCheck = true;
+                if (Btn(new Rect(w * 0.15f, u * 80, w * 0.7f, u * 6.5f), "迷路の設定", button)) mazeSettings = true;
+                Shadowed(new Rect(0, u * 88, w, u * 4),
                     $"迷路 {mazeSize:0}m・{cells}×{cells}マス・{timeLimit:0}秒（鬼の設定が使われます）", small, new Color(0.8f, 0.9f, 1f));
                 return;
             }
 
-            if (net.Error != null) Shadowed(new Rect(0, h - u * 5, w, u * 4), net.Error, small, Color.red);
+            if (net.Error != null && !IsPlacer) Shadowed(new Rect(0, h - u * 5, w, u * 4), net.Error, small, Color.red);
+            if (IsPlacer) { DrawPlacer(u, w, h); return; }
 
             // 壁の中にいるときは画面を赤く
             if (insideWall)
@@ -1495,6 +1501,71 @@ namespace InvisibleMaze
                 GUI.enabled = true;
             }
             else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼が「次へ」を押すのを\n待っています", mid, Color.white);
+        }
+
+        // ================================================================
+        // 配置係：通信はせず、迷路の範囲（外周・マスの線・入口・スタート地点）だけを床に出す。
+        // 俯瞰マーカーやアイテムマーカーを映すと、それが迷路のどのマスにあるかを表示する。
+
+        void CreatePlacerGrid()
+        {
+            var grid = new GameObject("PlacerGrid").transform;
+            grid.SetParent(mazeRoot, false);
+            float W = layout.Width, c = layout.cellSize, ox = layout.origin.x, oz = layout.origin.y;
+            const float line = 0.03f, edge = 0.07f;
+            for (int i = 0; i <= layout.cells; i++)
+            {
+                bool outer = i == 0 || i == layout.cells;
+                // 縦の線（奥へ伸びる）
+                AddBlock(grid, "GridZ", PrimitiveType.Cube, mazeLayer, outer ? wallMat : meMat,
+                    new Vector3(ox + i * c, 0.005f, oz + W * 0.5f), new Vector3(outer ? edge : line, 0.01f, W));
+                // 横の線（左右へ伸びる）。手前の外周は入口（手前左のマス）をあけておく
+                if (i == 0)
+                    AddBlock(grid, "GridX", PrimitiveType.Cube, mazeLayer, wallMat,
+                        new Vector3(ox + c + (W - c) * 0.5f, 0.005f, oz), new Vector3(W - c, 0.01f, edge));
+                else
+                    AddBlock(grid, "GridX", PrimitiveType.Cube, mazeLayer, outer ? wallMat : meMat,
+                        new Vector3(ox + W * 0.5f, 0.005f, oz + i * c), new Vector3(W, 0.01f, outer ? edge : line));
+            }
+        }
+
+        void DrawPlacer(float u, float w, float h)
+        {
+            Shadowed(new Rect(0, u * 4, w, u * 6), "配置係（マーカーを置く人）", mid, new Color(1f, 0.9f, 0.5f));
+            if (mazeRoot == null)
+            {
+                Shadowed(new Rect(w * 0.05f, u * 14, w * 0.9f, u * 12),
+                    "スタートマーカーを映すと、迷路の範囲が床に出ます。\n（通信はしないので、鬼や逃げる役のスマホとは別に使えます）",
+                    diagStyle, Color.white);
+            }
+            else
+            {
+                Shadowed(new Rect(w * 0.05f, u * 11, w * 0.9f, u * 12),
+                    $"迷路の範囲：{layout.Width:0}m × {layout.Width:0}m（{layout.cells}×{layout.cells}マス、青い線が外周）\n" +
+                    "赤い丸＝鬼のスタート、緑の丸＝逃げる役のスタート、手前左のすき間＝入口\n" +
+                    "壁は本番で毎回変わるので、ここには出ません",
+                    diagStyle, Color.white);
+
+                // 今カメラに映っているマーカーが、迷路のどこにあるか
+                var sb = new StringBuilder();
+                foreach (var (label, target) in allTargets)
+                {
+                    if (target == null || target == startTarget || target.TargetStatus.Status != Status.TRACKED) continue;
+                    var lp = mazeRoot.InverseTransformPoint(target.transform.position);
+                    var p = new Vector2(lp.x, lp.z);
+                    if (layout.Contains(p))
+                    {
+                        var cell = layout.CellOf(p);
+                        sb.Append($"{label}：迷路の中（左から{cell.x + 1}列目・手前から{cell.y + 1}行目、高さ{lp.y:0.0}m）\n");
+                    }
+                    else sb.Append($"{label}：迷路の外（高さ{lp.y:0.0}m）\n");
+                }
+                Shadowed(new Rect(w * 0.05f, u * 30, w * 0.9f, u * 6), "カメラに映っているマーカー", statusStyle, Color.white);
+                Shadowed(new Rect(w * 0.05f, u * 37, w * 0.9f, u * 30),
+                    sb.Length > 0 ? sb.ToString() : "置いたマーカーをカメラに映すと、迷路のどこにあるか表示します",
+                    diagStyle, sb.Length > 0 ? new Color(0.5f, 1f, 0.6f) : new Color(0.8f, 0.8f, 0.8f));
+            }
+            if (Btn(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ タイトルへ", button)) ReturnToTitle();
         }
 
         /// <summary>状態の一覧（項目名と状態を左右に並べ、OKは緑・待ちはオレンジ）</summary>
