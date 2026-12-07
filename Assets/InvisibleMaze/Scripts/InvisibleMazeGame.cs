@@ -482,7 +482,8 @@ namespace InvisibleMaze
             if (phase != Phase.Playing) return;
             bool hammer = kind == "hammer";
             if ((hammer ? hammers : wallItems) >= maxItems) { ShowToast("これ以上持てません"); return; }
-            if (!UseCooldown("item_" + kind, itemCooldown, hammer ? "ハンマー" : "壁アイテム")) return;
+            // デモでは試しやすいよう、同じアイテムマーカーからすぐ何度でも取れる（待ち時間なし）
+            if (!IsDemo && !UseCooldown("item_" + kind, itemCooldown, hammer ? "ハンマー" : "壁アイテム")) return;
             if (hammer) hammers++; else wallItems++;
             ShowToast(hammer ? "ハンマーを手に入れた！" : "壁を手に入れた！");
         }
