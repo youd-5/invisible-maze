@@ -17,6 +17,7 @@ namespace InvisibleMaze.EditorTools
         public static void BuildIOS()
         {
             if (!File.Exists(ScenePath)) InvisibleMazeSceneBuilder.Build();
+            AppIconSetup.Apply();
 
             PlayerSettings.productName = "Invisible Maze";
             PlayerSettings.companyName = "IPExperiment";

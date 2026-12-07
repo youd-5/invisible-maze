@@ -57,6 +57,7 @@ namespace InvisibleMaze.EditorTools
             game.overviewMarkers = new[] { LoadTex("OverviewMarker_A"), LoadTex("OverviewMarker_B"), LoadTex("OverviewMarker_C") }
                 .Where(t => t != null).ToArray();
             game.wallMaterial = GetOrCreateWallMaterial();
+            AppIconSetup.Apply();
 
             // 2台の通信に必要な設定（Android: インターネット権限）
             PlayerSettings.Android.forceInternetPermission = true;

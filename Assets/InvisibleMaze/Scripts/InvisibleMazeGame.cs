@@ -790,7 +790,7 @@ namespace InvisibleMaze
 
         // ================================================================
         // 画面表示
-        GUIStyle big, mid, small, button, smallButton;
+        GUIStyle big, mid, small, button, smallButton, statusStyle, diagStyle;
 
         void OnGUI()
         {
@@ -802,12 +802,16 @@ namespace InvisibleMaze
                 small = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.UpperLeft };
                 button = new GUIStyle(GUI.skin.button);
                 smallButton = new GUIStyle(GUI.skin.button);
+                statusStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleLeft, wordWrap = false, fontStyle = FontStyle.Bold };
+                diagStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.UpperLeft, wordWrap = true };
             }
             big.fontSize = (int)(u * 7);
             mid.fontSize = (int)(u * 3f);
             small.fontSize = (int)(u * 2.3f);
             button.fontSize = (int)(u * 3f);
             smallButton.fontSize = (int)(u * 2.3f);
+            statusStyle.fontSize = (int)(u * 2.8f);
+            diagStyle.fontSize = (int)(u * 1.9f);
             GUI.skin.textField.fontSize = (int)(u * 3.5f);
             float w = Screen.width;
             float h = Screen.height;
@@ -868,7 +872,7 @@ namespace InvisibleMaze
             }
 
             if (Time.time < toastUntil && !string.IsNullOrEmpty(toast))
-                Shadowed(new Rect(0, u * 58, w, u * 6), toast, mid, Color.white);
+                Shadowed(new Rect(w * 0.05f, u * 56, w * 0.9f, u * 10), toast, mid, Color.white);
         }
 
         void DrawLobby(float u, float w, string roleName, Color roleColor)
@@ -890,8 +894,8 @@ namespace InvisibleMaze
             if (IsHost)
             {
                 Shadowed(new Rect(0, y, w, u * 5), $"このスマホのIP:  {localIp}", mid, Color.cyan);
-                Shadowed(new Rect(0, y + u * 5, w, u * 4), "逃げる役のスマホにこの番号を入力してもらってください", small, Color.white);
-                y += u * 11;
+                Shadowed(new Rect(0, y + u * 5, w, u * 4), "逃げる役にこの番号を入力してもらう", small, Color.white);
+                y += u * 12;
             }
             else if (net.PeerAddress == null)
             {
@@ -903,19 +907,42 @@ namespace InvisibleMaze
                 }
                 return;
             }
+            else
+            {
+                Shadowed(new Rect(0, y, w, u * 5), $"接続先: {net.PeerAddress}", mid, Color.cyan);
+                y += u * 7;
+            }
 
-            string Mark(bool ok) => ok ? "OK" : "…";
-            Shadowed(new Rect(0, y, w, u * 5), $"相手との接続 : {Mark(net.Connected)}", mid, Color.white);
-            Shadowed(new Rect(0, y + u * 5, w, u * 5), $"自分の迷路   : {(anchored ? "OK" : "スタートマーカーを読んでください")}", mid, Color.white);
-            Shadowed(new Rect(0, y + u * 10, w, u * 5), $"相手の迷路   : {Mark(remoteAnchored && net.Connected)}", mid, Color.white);
+            // 準備の状態（3行）。折り返さないよう短い文言で、1行ずつ間をあけて表示する
+            bool connected = net.Connected;
+            string myMaze = mazeRoot != null ? "OK"
+                          : anchored ? "位置OK・鬼とつながると表示"
+                          : "スタートマーカーを映して";
+            var rows = new (string label, string value, bool ok)[]
+            {
+                ("相手との接続", connected ? "OK" : "待っています", connected),
+                ("自分の迷路",   myMaze, mazeRoot != null),
+                ("相手の迷路",   remoteAnchored && connected ? "OK" : "待っています", remoteAnchored && connected),
+            };
+            float x0 = w * 0.06f, rowH = u * 6.5f;
+            GUI.color = new Color(0f, 0f, 0f, 0.45f);
+            GUI.DrawTexture(new Rect(w * 0.03f, y - u * 1, w * 0.94f, rowH * rows.Length + u * 2), Texture2D.whiteTexture);
+            GUI.color = Color.white;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                float ry = y + rowH * i;
+                Shadowed(new Rect(x0, ry, w * 0.4f, rowH), rows[i].label, statusStyle, Color.white);
+                Shadowed(new Rect(x0 + w * 0.36f, ry, w * 0.58f, rowH), rows[i].value, statusStyle,
+                    rows[i].ok ? new Color(0.4f, 1f, 0.5f) : new Color(1f, 0.75f, 0.3f));
+            }
 
             if (IsHost)
             {
                 GUI.enabled = CanHostStart;
-                if (GUI.Button(new Rect(w * 0.25f, u * 80, w * 0.5f, u * 9), "スタート", button)) HostStart();
+                if (GUI.Button(new Rect(w * 0.25f, u * 81, w * 0.5f, u * 9), "スタート", button)) HostStart();
                 GUI.enabled = true;
             }
-            else if (net.Connected) Shadowed(new Rect(0, u * 80, w, u * 6), "鬼がスタートするのを待っています", mid, Color.white);
+            else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼がスタートするのを\n待っています", mid, Color.white);
         }
 
         /// <summary>動かないときの原因を探すための情報（待機画面の下に小さく出す）</summary>
@@ -926,7 +953,7 @@ namespace InvisibleMaze
             sb.Append($"[診断] Vuforia初期化: {vuforiaInitResult} / 起動: {(vuforiaStarted ? "済" : "未")} / マーカー登録: {targetsCreated}/{targetsWanted}\n");
             sb.Append($"スタートマーカー: {start} / 迷路の種: {(mazeSeed != 0 ? "あり" : "なし")} / 迷路: {(mazeRoot != null ? "表示中" : "なし")}");
             if (!string.IsNullOrEmpty(diagError)) sb.Append($"\nエラー: {diagError}");
-            Shadowed(new Rect(u * 1.5f, u * 66, w - u * 3f, u * 12), sb.ToString(), small, new Color(1f, 1f, 0.6f));
+            Shadowed(new Rect(u * 1.5f, u * 67, w - u * 3f, u * 13), sb.ToString(), diagStyle, new Color(1f, 1f, 0.6f));
         }
 
         void DrawPlaying(float u, float w, float h, string roleName, Color roleColor)
