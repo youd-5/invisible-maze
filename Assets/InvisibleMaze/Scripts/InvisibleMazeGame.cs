@@ -43,12 +43,15 @@ namespace InvisibleMaze
         public float markerWidth = 0.20f;
 
         [Header("迷路サイズ")]
-        [Tooltip("迷路の一辺（メートル）")] public float mazeSize = 3f;
+        [Tooltip("迷路の一辺（メートル）")] public float mazeSize = 5f;
         [Tooltip("壁の高さ（メートル）")] public float wallHeight = 3f;
-        [Tooltip("一辺のマス数。3m÷4 = 通路幅75cm")] public int cells = 4;
+        [Tooltip("一辺のマス数。5m÷5 = 通路幅1m")] public int cells = 5;
         [Tooltip("壁の厚み（メートル）")] public float wallThickness = 0.06f;
         [Tooltip("スタートマーカーの中心から迷路の入口までの距離（メートル）")] public float entranceGap = 0.15f;
-        [Tooltip("回り道を作るために追加で取り除く内側の壁の数")] public int extraOpenings = 3;
+        [Tooltip("回り道を作るために追加で取り除く内側の壁の数")] public int extraOpenings = 4;
+
+        [Header("スタート位置")]
+        [Tooltip("スタートマーカーからこの距離（m）以上離れないとスタートできない")] public float minStartDistance = 3f;
         [Tooltip("0なら毎回ランダムな迷路。それ以外は固定の迷路（鬼側の設定が使われる）")] public int seed = 0;
 
         [Header("ルール")]
@@ -103,6 +106,7 @@ namespace InvisibleMaze
 
         // --- 俯瞰図・目印 ---
         Transform myIcon, remoteIcon, previewBar;
+        Renderer startSpotOni, startSpotRunner;
         Renderer previewRenderer;
         Material wallMat, floorMat, meMat, oniMat, runnerMat, hammerPreviewMat, wallPreviewMat;
         Camera cam, overviewCam;
@@ -309,11 +313,12 @@ namespace InvisibleMaze
 
         /// <summary>
         /// 役の選択画面に戻る。通信を切り、迷路の形・アイテムなどを消す。
-        /// 迷路を置いた位置（スタートマーカーで決めた位置）は覚えておくので、読み直さなくてよい。
+        /// 迷路を置いた位置も忘れるので、次はスタートマーカーを読み直して迷路を置き直す。
         /// </summary>
         void ReturnToTitle()
         {
             StopBuzzer();
+            anchored = false;
             net?.Dispose();
             net = null;
             role = Role.None;
@@ -573,6 +578,12 @@ namespace InvisibleMaze
                 TryCatchRunner();
 
             remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
+
+            // スタート地点の丸は、待機中とカウントダウン中だけ見せる（デモでは出さない）
+            bool showSpots = !IsDemo && (phase == Phase.Lobby || phase == Phase.Countdown);
+            if (startSpotOni != null) startSpotOni.enabled = showSpots;
+            if (startSpotRunner != null) startSpotRunner.enabled = showSpots;
+
             UpdatePreview();
             UpdateOverview();
 
@@ -613,7 +624,37 @@ namespace InvisibleMaze
             StopBuzzer();
         }
 
-        bool CanHostStart => anchored && (remoteAnchored && net.Connected || allowSoloStart);
+        bool CanHostStart => anchored && mazeRoot != null &&
+                             (allowSoloStart ||
+                              (remoteAnchored && net.Connected &&
+                               AtStartSpot(PlayerLocalXZ(), oni: true) && AtStartSpot(remotePos, oni: false)));
+
+        // ---- スタート位置：鬼と逃げる役は、迷路の対角の角からスタートする ----
+        // 鬼＝右手前の角（スタートマーカーから見て右・手前）、逃げる役＝左奥の角
+
+        Vector2Int StartCellFor(bool oni) =>
+            oni ? new Vector2Int(layout.cells - 1, 0) : new Vector2Int(0, layout.cells - 1);
+
+        static string StartCornerName(bool oni) => oni ? "右手前の角" : "左奥の角";
+        static string StartColorName(bool oni) => oni ? "赤" : "緑";
+
+        bool InStartCell(Vector2 p, bool oni)
+        {
+            if (layout == null) return false;
+            var c = layout.CellCenter(StartCellFor(oni));
+            float half = layout.cellSize * 0.5f;
+            return Mathf.Abs(p.x - c.x) <= half && Mathf.Abs(p.y - c.y) <= half;
+        }
+
+        /// <summary>スタート地点（自分の角のマス）にいて、かつスタートマーカー（迷路の原点）から規定の距離以上離れているか</summary>
+        bool AtStartSpot(Vector2 p, bool oni) => InStartCell(p, oni) && p.magnitude >= minStartDistance;
+
+        string StartSpotText(Vector2 p, bool oni)
+        {
+            if (AtStartSpot(p, oni)) return "OK";
+            if (InStartCell(p, oni)) return $"マーカーから{minStartDistance:0}m以上離れて";
+            return $"{StartColorName(oni)}の丸へ（{StartCornerName(oni)}）";
+        }
 
         void HostStart()
         {
@@ -748,6 +789,15 @@ namespace InvisibleMaze
 
             myIcon = CreateIcon("Me", meMat);
             remoteIcon = CreateIcon("Remote", IsHost ? runnerMat : oniMat);
+
+            // スタート地点の目印（待機中だけARで見える床の丸）：鬼＝赤、逃げる役＝緑
+            float spot = layout.cellSize * 0.7f;
+            var co = layout.CellCenter(StartCellFor(true));
+            var cr = layout.CellCenter(StartCellFor(false));
+            startSpotOni = AddBlock(mazeRoot, "StartSpot_Oni", PrimitiveType.Cylinder, mazeLayer, oniMat,
+                new Vector3(co.x, 0.01f, co.y), new Vector3(spot, 0.01f, spot)).GetComponent<Renderer>();
+            startSpotRunner = AddBlock(mazeRoot, "StartSpot_Runner", PrimitiveType.Cylinder, mazeLayer, runnerMat,
+                new Vector3(cr.x, 0.01f, cr.y), new Vector3(spot, 0.01f, spot)).GetComponent<Renderer>();
 
             // アイテムを使う場所の目印（ARで見える）
             var bar = AddBlock(mazeRoot, "ItemPreview", PrimitiveType.Cube, mazeLayer, hammerPreviewMat, Vector3.zero, Vector3.one);
@@ -1051,11 +1101,18 @@ namespace InvisibleMaze
             string myMaze = mazeRoot != null ? "OK"
                           : anchored ? "位置OK・鬼とつながると表示"
                           : "スタートマーカーを映して";
+            // スタート地点：鬼＝右手前の角（赤い丸）、逃げる役＝左奥の角（緑の丸）
+            bool meOni = IsHost;
+            bool remoteReady = remoteAnchored && connected;
+            string myPos = mazeRoot != null ? StartSpotText(PlayerLocalXZ(), meOni) : "迷路を置いてから";
+            string remotePosText = remoteReady ? (AtStartSpot(remotePos, !meOni) ? "OK" : "移動中") : "待っています";
             var rows = new (string label, string value, bool ok)[]
             {
                 ("相手との接続", connected ? "OK" : "待っています", connected),
                 ("自分の迷路",   myMaze, mazeRoot != null),
-                ("相手の迷路",   remoteAnchored && connected ? "OK" : "待っています", remoteAnchored && connected),
+                ("相手の迷路",   remoteReady ? "OK" : "待っています", remoteReady),
+                ("自分の位置",   myPos, mazeRoot != null && AtStartSpot(PlayerLocalXZ(), meOni)),
+                ("相手の位置",   remotePosText, remoteReady && AtStartSpot(remotePos, !meOni)),
             };
             float x0 = w * 0.06f, rowH = u * 6.5f;
             GUI.color = new Color(0f, 0f, 0f, 0.45f);
