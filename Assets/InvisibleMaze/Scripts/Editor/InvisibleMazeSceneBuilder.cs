@@ -54,6 +54,8 @@ namespace InvisibleMaze.EditorTools
             game.runnerMarker = LoadTex("RunnerMarker");
             game.hammerMarker = LoadTex("ItemMarker_Hammer");
             game.wallItemMarker = LoadTex("ItemMarker_Wall");
+            game.smokeItemMarker = LoadTex("ItemMarker_Smoke");
+            game.trapItemMarker = LoadTex("ItemMarker_Trap");
             game.overviewMarkers = new[] { LoadTex("OverviewMarker_A"), LoadTex("OverviewMarker_B"), LoadTex("OverviewMarker_C") }
                 .Where(t => t != null).ToArray();
             game.wallMaterial = GetOrCreateWallMaterial();

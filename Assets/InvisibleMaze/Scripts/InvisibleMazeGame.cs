@@ -40,6 +40,8 @@ namespace InvisibleMaze
         [Tooltip("道中に置く俯瞰マーカー")] public Texture2D[] overviewMarkers;
         public Texture2D hammerMarker;
         public Texture2D wallItemMarker;
+        public Texture2D smokeItemMarker;
+        public Texture2D trapItemMarker;
         [Tooltip("印刷したマーカーの横幅（メートル）。実物を測って合わせること")]
         public float markerWidth = 0.20f;
 
@@ -59,6 +61,9 @@ namespace InvisibleMaze
         [Tooltip("同じ俯瞰マーカーを再使用できるまでの秒数")] public float overviewCooldown = 20f;
         [Tooltip("同じアイテムマーカーから再びアイテムを取れるまでの秒数")] public float itemCooldown = 20f;
         [Tooltip("アイテムを同時に持てる数（種類ごと）")] public int maxItems = 3;
+        [Tooltip("煙幕で相手の画面が見えなくなる秒数")] public float smokeDuration = 3f;
+        [Tooltip("罠を踏んだとき画面が真っ暗になる秒数")] public float trapDuration = 3f;
+        [Tooltip("罠を踏んだとみなす半径（m）")] public float trapRadius = 0.4f;
         [Tooltip("スマホを点ではなくこの半径の円として当たり判定する（メートル）")] public float playerRadius = 0.08f;
 
         [Header("見た目")]
@@ -134,13 +139,16 @@ namespace InvisibleMaze
         float overviewUntil;
 
         // --- マーカー ---
-        ImageTargetBehaviour startTarget, runnerTarget, hammerTarget, wallItemTarget;
+        ImageTargetBehaviour startTarget, runnerTarget, hammerTarget, wallItemTarget, smokeTarget, trapTarget;
         readonly Dictionary<ImageTargetBehaviour, string> overviewTargets = new Dictionary<ImageTargetBehaviour, string>();
         readonly Dictionary<string, float> readyTime = new Dictionary<string, float>();
         readonly Dictionary<ObserverBehaviour, Status> lastStatus = new Dictionary<ObserverBehaviour, Status>();
 
         // --- プレイヤー ---
-        int hammers, wallItems;
+        int hammers, wallItems, smokes, traps;
+        int smokeSeqSent, lastSmokeSeqRecv;
+        float smokedUntil, trappedUntil;
+        Material trapMat;
         bool insideWall;
         int wallHitCount;
         float nextVibrateTime;
@@ -179,6 +187,7 @@ namespace InvisibleMaze
             oniMat = Make(new Color(1f, 0.2f, 0.2f));
             runnerMat = Make(new Color(0.2f, 0.9f, 0.5f));
             hammerPreviewMat = Make(new Color(1f, 0.3f, 0.1f));
+            trapMat = Make(new Color(0.45f, 0.1f, 0.1f));
             wallPreviewMat = Make(new Color(0.2f, 1f, 0.4f));
 
             cam.cullingMask &= ~(1 << overviewOnlyLayer); // ARカメラには俯瞰専用のものを映さない
@@ -251,7 +260,7 @@ namespace InvisibleMaze
         void CreateAllTargets()
         {
             // すでに登録してあるものは消す
-            foreach (var t in new[] { startTarget, runnerTarget, hammerTarget, wallItemTarget })
+            foreach (var t in new[] { startTarget, runnerTarget, hammerTarget, wallItemTarget, smokeTarget, trapTarget })
                 if (t != null) Destroy(t.gameObject);
             foreach (var t in overviewTargets.Keys)
                 if (t != null) Destroy(t.gameObject);
@@ -265,6 +274,8 @@ namespace InvisibleMaze
             runnerTarget = CreateTarget(factory, runnerMarker, "Runner");
             hammerTarget = CreateTarget(factory, hammerMarker, "Item_Hammer");
             wallItemTarget = CreateTarget(factory, wallItemMarker, "Item_Wall");
+            smokeTarget = CreateTarget(factory, smokeItemMarker, "Item_Smoke");
+            trapTarget = CreateTarget(factory, trapItemMarker, "Item_Trap");
             if (overviewMarkers != null)
             {
                 for (int i = 0; i < overviewMarkers.Length; i++)
@@ -282,6 +293,8 @@ namespace InvisibleMaze
             foreach (var kv in overviewTargets) allTargets.Add(("俯瞰 " + kv.Value, kv.Key));
             allTargets.Add(("ハンマー", hammerTarget));
             allTargets.Add(("壁", wallItemTarget));
+            allTargets.Add(("煙幕", smokeTarget));
+            allTargets.Add(("トラップ", trapTarget));
         }
 
         ImageTargetBehaviour CreateTarget(ObserverFactory factory, Texture2D tex, string targetName)
@@ -384,6 +397,7 @@ namespace InvisibleMaze
             edits.Clear();
             editCounter = 0;
             hammers = wallItems = 0;
+            ResetItemEffects();
             wallHitCount = 0;
             overviewUntil = 0f;
             readyTime.Clear();
@@ -409,6 +423,8 @@ namespace InvisibleMaze
             else if (behaviour == runnerTarget) { /* 見通しの判定が要るので Update() で毎フレーム調べる */ }
             else if (behaviour == hammerTarget) OnItemMarker("hammer");
             else if (behaviour == wallItemTarget) OnItemMarker("wall");
+            else if (behaviour == smokeTarget) OnItemMarker("smoke");
+            else if (behaviour == trapTarget) OnItemMarker("trap");
             else if (behaviour is ImageTargetBehaviour it && overviewTargets.TryGetValue(it, out var label)) OnOverviewMarker(label);
         }
 
@@ -480,30 +496,47 @@ namespace InvisibleMaze
         void OnItemMarker(string kind)
         {
             if (phase != Phase.Playing) return;
-            bool hammer = kind == "hammer";
-            if ((hammer ? hammers : wallItems) >= maxItems) { ShowToast("これ以上持てません"); return; }
+            var item = kind == "hammer" ? Aim.Hammer : kind == "wall" ? Aim.Wall : kind == "smoke" ? Aim.Smoke : Aim.Trap;
+            if (ItemCount(item) >= maxItems) { ShowToast("これ以上持てません"); return; }
             // デモでは試しやすいよう、同じアイテムマーカーからすぐ何度でも取れる（待ち時間なし）
-            if (!IsDemo && !UseCooldown("item_" + kind, itemCooldown, hammer ? "ハンマー" : "壁アイテム")) return;
-            if (hammer) hammers++; else wallItems++;
-            ShowToast(hammer ? "ハンマーを手に入れた！" : "壁を手に入れた！");
+            if (!IsDemo && !UseCooldown("item_" + kind, itemCooldown, ItemName(item))) return;
+            AddItem(item, +1);
+            ShowToast($"{ItemName(item)}を手に入れた！");
         }
 
         // ================================================================
         // アイテムを使う
+        //   ハンマー・壁・トラップ：①ボタンをタップ → 画面中央に照準 → ②狙って画面をタップで実行
+        //   煙幕：ボタンをタップするとすぐ使う（相手の画面が数秒、煙で見えなくなる）
 
-        // 操作：①アイテムのボタンをタップ → 画面中央に照準が出る → ②スマホを動かして狙い、画面をタップで実行
-        enum Aim { None, Hammer, Wall }
+        enum Aim { None, Hammer, Wall, Smoke, Trap }
         Aim aiming = Aim.None;
         const float AimRange = 3.5f; // 照準が届く距離（m）
+
+        static string ItemName(Aim a) => a == Aim.Hammer ? "ハンマー" : a == Aim.Wall ? "壁" : a == Aim.Smoke ? "煙幕" : "トラップ";
+
+        int ItemCount(Aim a) => a == Aim.Hammer ? hammers : a == Aim.Wall ? wallItems : a == Aim.Smoke ? smokes : a == Aim.Trap ? traps : 0;
+
+        void AddItem(Aim a, int delta)
+        {
+            if (a == Aim.Hammer) hammers += delta;
+            else if (a == Aim.Wall) wallItems += delta;
+            else if (a == Aim.Smoke) smokes += delta;
+            else if (a == Aim.Trap) traps += delta;
+        }
 
         /// <summary>
         /// 照準（画面の中央＝カメラの正面）の先にある、アイテムを使う場所を求める。
         /// ハンマー：視線が最初に当たる壁。　壁：視線が当たる床の点に一番近いマスの境目。
+        /// トラップ：視線が当たる床の点（floorPoint に返す）。
         /// 使えないときは false と、その理由を返す。
         /// </summary>
-        bool GetAimTarget(Aim kind, out MazeLayout.Edge edge, out string reason)
+        bool GetAimTarget(Aim kind, out MazeLayout.Edge edge, out string reason) => GetAimTarget(kind, out edge, out _, out reason);
+
+        bool GetAimTarget(Aim kind, out MazeLayout.Edge edge, out Vector2 floorPoint, out string reason)
         {
             edge = default;
+            floorPoint = default;
             reason = "";
             if (layout == null || mazeRoot == null) { reason = "迷路がありません"; return false; }
             var o = mazeRoot.InverseTransformPoint(cam.transform.position);
@@ -519,13 +552,24 @@ namespace InvisibleMaze
                 return true;
             }
 
-            // 壁を作る：床に照準を当てる
-            if (d.y > -0.05f) { reason = "壁を作りたい床に照準を向けてください"; return false; }
+            // 壁・トラップ：床に照準を当てる
+            string what = kind == Aim.Trap ? "罠を置きたい" : "壁を作りたい";
+            if (d.y > -0.05f) { reason = $"{what}床に照準を向けてください"; return false; }
             float tFloor = -o.y / d.y;
             if (tFloor > AimRange) { reason = "遠すぎます（3.5m以内）"; return false; }
             if (hitWall && tWall < tFloor) { reason = "その場所は壁の向こう側です"; return false; }
-            var p = o + d * tFloor;
-            if (!layout.NearestEdgeToPoint(new Vector2(p.x, p.z), out edge)) { reason = "迷路の外です"; return false; }
+            var p3 = o + d * tFloor;
+            var p = new Vector2(p3.x, p3.z);
+            floorPoint = p;
+
+            if (kind == Aim.Trap)
+            {
+                if (!layout.Contains(p)) { reason = "迷路の外です"; return false; }
+                if (layout.IsInsideWall(p, 0.1f)) { reason = "壁の上には置けません"; return false; }
+                return true;
+            }
+
+            if (!layout.NearestEdgeToPoint(p, out edge)) { reason = "迷路の外です"; return false; }
             if (layout.IsBoundary(edge)) { reason = "外周には作れません"; return false; }
             if (layout.HasWall(edge)) { reason = "もう壁があります"; return false; }
             // 置いたせいで行けないマスができるなら置かない
@@ -536,11 +580,12 @@ namespace InvisibleMaze
             return true;
         }
 
-        /// <summary>1回目のタップ：照準を出す</summary>
+        /// <summary>1回目のタップ：照準を出す（煙幕はすぐ使う）</summary>
         void StartAiming(Aim kind)
         {
             if (phase != Phase.Playing || mazeRoot == null || passThrough) return;
-            if ((kind == Aim.Hammer ? hammers : wallItems) <= 0) return;
+            if (ItemCount(kind) <= 0) return;
+            if (kind == Aim.Smoke) { UseSmoke(); return; }
             aiming = kind;
         }
 
@@ -548,20 +593,104 @@ namespace InvisibleMaze
         void ConfirmAim()
         {
             if (aiming == Aim.None) return;
-            if (!GetAimTarget(aiming, out var e, out var reason)) { ShowToast(reason, 1.5f); return; }
+            if (!GetAimTarget(aiming, out var e, out var floorPoint, out var reason)) { ShowToast(reason, 1.5f); return; }
             if (aiming == Aim.Hammer)
             {
                 AddEdit(e, false);
-                hammers--;
                 ShowToast("壁を壊した！");
             }
-            else
+            else if (aiming == Aim.Wall)
             {
                 AddEdit(e, true);
-                wallItems--;
                 ShowToast("壁を作った！");
             }
+            else if (aiming == Aim.Trap)
+            {
+                PlaceTrap(floorPoint);
+                ShowToast("罠を置いた！（相手には見えません）");
+            }
+            AddItem(aiming, -1);
             aiming = Aim.None;
+        }
+
+        // ---- 煙幕：使うと相手の画面が数秒、白い煙で見えなくなる ----
+        void UseSmoke()
+        {
+            AddItem(Aim.Smoke, -1);
+            smokeSeqSent++; // 次の送信で相手に伝わる（相手は番号が増えたら煙を出す）
+            if (IsDemo) smokedUntil = Time.time + smokeDuration; // デモでは自分の画面で試す
+            ShowToast(IsDemo ? "煙幕！（デモなので自分の画面に出ます）" : "煙幕を投げた！");
+        }
+
+        // ---- トラップ：床に見えない罠を置く。相手が踏むと数秒、画面が真っ暗になる ----
+        struct Trap
+        {
+            public string id;
+            public Vector2 pos;
+            public float placedTime;
+        }
+        readonly List<Trap> myTraps = new List<Trap>();          // 自分が置いた罠（相手に送る）
+        readonly List<Trap> remoteTraps = new List<Trap>();      // 相手が置いた罠（自分が踏むか調べる）
+        readonly HashSet<string> trapsITriggered = new HashSet<string>(); // 自分が踏んだ相手の罠（相手に送る）
+        readonly Dictionary<string, GameObject> trapObjects = new Dictionary<string, GameObject>();
+        int trapCounter;
+
+        void PlaceTrap(Vector2 p)
+        {
+            var trap = new Trap { id = (IsHost ? "O" : "R") + "T" + (++trapCounter), pos = p, placedTime = Time.time };
+            myTraps.Add(trap);
+            // 置いた本人にだけ見える小さな印
+            var go = AddBlock(mazeRoot, "MyTrap", PrimitiveType.Cylinder, mazeLayer, trapMat,
+                new Vector3(p.x, 0.01f, p.y), new Vector3(trapRadius * 1.2f, 0.01f, trapRadius * 1.2f));
+            trapObjects[trap.id] = go;
+        }
+
+        void RemoveMyTrap(string id)
+        {
+            myTraps.RemoveAll(t => t.id == id);
+            if (trapObjects.TryGetValue(id, out var go)) { if (go != null) Destroy(go); trapObjects.Remove(id); }
+        }
+
+        /// <summary>自分が罠を踏んだか調べる（プレイ中、毎フレーム）</summary>
+        void UpdateTraps()
+        {
+            if (phase != Phase.Playing || mazeRoot == null) return;
+            var me = PlayerLocalXZ();
+            foreach (var t in remoteTraps)
+            {
+                if (trapsITriggered.Contains(t.id)) continue;
+                if (Vector2.Distance(me, t.pos) <= trapRadius)
+                {
+                    trapsITriggered.Add(t.id);
+                    trappedUntil = Time.time + trapDuration;
+                }
+            }
+            // デモでは、自分の罠を置いて2秒たったら自分で踏めるようにする
+            if (IsDemo)
+            {
+                foreach (var t in myTraps.ToArray())
+                {
+                    if (Time.time - t.placedTime < 2f) continue;
+                    if (Vector2.Distance(me, t.pos) <= trapRadius)
+                    {
+                        RemoveMyTrap(t.id);
+                        trappedUntil = Time.time + trapDuration;
+                    }
+                }
+            }
+        }
+
+        void ResetItemEffects()
+        {
+            smokes = traps = 0;
+            smokeSeqSent = 0;
+            lastSmokeSeqRecv = 0;
+            smokedUntil = trappedUntil = 0f;
+            foreach (var id in trapObjects.Keys.ToArray()) RemoveMyTrap(id);
+            myTraps.Clear();
+            remoteTraps.Clear();
+            trapsITriggered.Clear();
+            trapCounter = 0;
         }
 
         void AddEdit(MazeLayout.Edge e, bool present)
@@ -621,6 +750,7 @@ namespace InvisibleMaze
             prevPhase = phase;
             if (phase == Phase.Playing && mazeRoot != null) UpdatePassThrough();
             else passThrough = false;
+            UpdateTraps();
 
             UpdatePreview();
             UpdateOverview();
@@ -758,6 +888,11 @@ namespace InvisibleMaze
             sb.Append('|').Append(mazeSize.ToString("F1", Inv))
               .Append('|').Append(cells)
               .Append('|').Append(timeLimit.ToString("F0", Inv));
+            // アイテム：煙幕の番号／自分が置いた罠／自分が踏んだ相手の罠
+            sb.Append('|').Append(smokeSeqSent).Append('|');
+            foreach (var tr in myTraps)
+                sb.Append(tr.id).Append(',').Append(tr.pos.x.ToString("F2", Inv)).Append(',').Append(tr.pos.y.ToString("F2", Inv)).Append(';');
+            sb.Append('|').Append(string.Join(";", trapsITriggered));
             net.Send(sb.ToString());
         }
 
@@ -798,8 +933,35 @@ namespace InvisibleMaze
                     timeLeft = ParseF(f[9]);
                 }
 
-                if (pktRound == round) MergeEdits(f[10]);
+                if (pktRound == round)
+                {
+                    MergeEdits(f[10]);
+                    if (f.Length >= 17) ReceiveItemEffects(f[14], f[15], f[16]);
+                }
             }
+        }
+
+        void ReceiveItemEffects(string smokeSeq, string trapList, string triggered)
+        {
+            // 煙幕：相手の番号が増えたら、自分の画面に煙を出す
+            if (int.TryParse(smokeSeq, NumberStyles.Integer, Inv, out var seq) && seq > lastSmokeSeqRecv)
+            {
+                lastSmokeSeqRecv = seq;
+                if (phase == Phase.Playing) { smokedUntil = Time.time + smokeDuration; ShowToast("煙幕を投げられた！"); }
+            }
+            // 相手が置いた罠（自分には見えない）
+            remoteTraps.Clear();
+            if (!string.IsNullOrEmpty(trapList))
+                foreach (var item in trapList.Split(';'))
+                {
+                    var q = item.Split(',');
+                    if (q.Length < 3) continue;
+                    remoteTraps.Add(new Trap { id = q[0], pos = new Vector2(ParseF(q[1]), ParseF(q[2])) });
+                }
+            // 相手が踏んだ、自分の罠
+            if (!string.IsNullOrEmpty(triggered))
+                foreach (var id in triggered.Split(';'))
+                    if (trapObjects.ContainsKey(id)) { RemoveMyTrap(id); ShowToast("相手が罠にかかった！"); }
         }
 
         void MergeEdits(string s)
@@ -1053,16 +1215,26 @@ namespace InvisibleMaze
         {
             // プレイ中でなくなった・アイテムがなくなったら照準をやめる
             if (aiming != Aim.None &&
-                (phase != Phase.Playing || mazeRoot == null || (aiming == Aim.Hammer ? hammers : wallItems) <= 0))
+                (phase != Phase.Playing || mazeRoot == null || passThrough || ItemCount(aiming) <= 0))
                 aiming = Aim.None;
 
             if (previewRenderer == null) return;
             bool show = false;
-            if (aiming != Aim.None && GetAimTarget(aiming, out var e, out _))
+            if (aiming != Aim.None && GetAimTarget(aiming, out var e, out var fp, out _))
             {
                 show = true;
-                previewRenderer.sharedMaterial = aiming == Aim.Hammer ? hammerPreviewMat : wallPreviewMat;
-                PlacePreview(e);
+                if (aiming == Aim.Trap)
+                {
+                    // 罠：床に、踏んだとみなす範囲の大きさの印を出す
+                    previewRenderer.sharedMaterial = trapMat;
+                    previewBar.localPosition = new Vector3(fp.x, 0.02f, fp.y);
+                    previewBar.localScale = new Vector3(trapRadius * 2f, 0.02f, trapRadius * 2f);
+                }
+                else
+                {
+                    previewRenderer.sharedMaterial = aiming == Aim.Hammer ? hammerPreviewMat : wallPreviewMat;
+                    PlacePreview(e);
+                }
             }
             previewRenderer.enabled = show;
         }
@@ -1173,11 +1345,11 @@ namespace InvisibleMaze
             {
                 Shadowed(new Rect(0, u * 10, w, u * 10), "INVISIBLE MAZE\n鬼ごっこ", big, Color.white);
                 Shadowed(new Rect(0, u * 24, w, u * 5), "役を選んでください", mid, Color.white);
-                if (GUI.Button(new Rect(w * 0.15f, u * 31, w * 0.7f, u * 9), "鬼", button)) ChooseRole(Role.Oni);
-                if (GUI.Button(new Rect(w * 0.15f, u * 43, w * 0.7f, u * 9), "逃げる役", button)) ChooseRole(Role.Runner);
-                if (GUI.Button(new Rect(w * 0.15f, u * 58, w * 0.7f, u * 7), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
-                if (GUI.Button(new Rect(w * 0.15f, u * 67, w * 0.7f, u * 7), "マーカー確認", button)) markerCheck = true;
-                if (GUI.Button(new Rect(w * 0.15f, u * 76, w * 0.7f, u * 7), "迷路の設定", button)) mazeSettings = true;
+                if (Btn(new Rect(w * 0.15f, u * 31, w * 0.7f, u * 9), "鬼", button)) ChooseRole(Role.Oni);
+                if (Btn(new Rect(w * 0.15f, u * 43, w * 0.7f, u * 9), "逃げる役", button)) ChooseRole(Role.Runner);
+                if (Btn(new Rect(w * 0.15f, u * 58, w * 0.7f, u * 7), "デモ（1人で迷路を試す）", button)) ChooseRole(Role.Demo);
+                if (Btn(new Rect(w * 0.15f, u * 67, w * 0.7f, u * 7), "マーカー確認", button)) markerCheck = true;
+                if (Btn(new Rect(w * 0.15f, u * 76, w * 0.7f, u * 7), "迷路の設定", button)) mazeSettings = true;
                 Shadowed(new Rect(0, u * 84, w, u * 4),
                     $"迷路 {mazeSize:0}m・{cells}×{cells}マス・{timeLimit:0}秒（鬼の設定が使われます）", small, new Color(0.8f, 0.9f, 1f));
                 return;
@@ -1218,15 +1390,37 @@ namespace InvisibleMaze
                     Shadowed(new Rect(0, u * 82, w, u * 4), $"壁に入った回数: {wallHitCount}", mid, Color.white);
                     if (IsHost)
                     {
-                        if (GUI.Button(new Rect(w * 0.05f, u * 88, w * 0.43f, u * 8), "もう一度", button)) NewRound();
-                        if (GUI.Button(new Rect(w * 0.52f, u * 88, w * 0.43f, u * 8), "タイトルへ", button)) ReturnToTitle();
+                        if (Btn(new Rect(w * 0.05f, u * 88, w * 0.43f, u * 8), "もう一度", button)) NewRound();
+                        if (Btn(new Rect(w * 0.52f, u * 88, w * 0.43f, u * 8), "タイトルへ", button)) ReturnToTitle();
                     }
                     else
                     {
                         Shadowed(new Rect(0, u * 76, w, u * 5), "鬼が「もう一度」を押すのを待っています", mid, Color.white);
-                        if (GUI.Button(new Rect(w * 0.3f, u * 88, w * 0.4f, u * 8), "タイトルへ", button)) ReturnToTitle();
+                        if (Btn(new Rect(w * 0.3f, u * 88, w * 0.4f, u * 8), "タイトルへ", button)) ReturnToTitle();
                     }
                     break;
+                }
+            }
+
+            // アイテムの効果（プレイ中だけ）：罠＝真っ暗、煙幕＝白い煙。ボタンより上に重ねて、画面を隠す
+            if (phase == Phase.Playing)
+            {
+                if (Time.time < trappedUntil)
+                {
+                    GUI.color = new Color(0f, 0f, 0f, 0.97f);
+                    GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+                    GUI.color = Color.white;
+                    Shadowed(new Rect(w * 0.05f, u * 40, w * 0.9f, u * 14),
+                        $"罠にかかった！\nあと {trappedUntil - Time.time:0.0} 秒", big, new Color(1f, 0.4f, 0.3f));
+                }
+                else if (Time.time < smokedUntil)
+                {
+                    // 煙は、残り時間が少なくなるほど薄くなる
+                    float a = Mathf.Clamp01((smokedUntil - Time.time) / 0.8f);
+                    GUI.color = new Color(0.92f, 0.93f, 0.95f, 0.96f * a);
+                    GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+                    GUI.color = Color.white;
+                    Shadowed(new Rect(w * 0.05f, u * 40, w * 0.9f, u * 10), "煙幕！", big, new Color(0.4f, 0.45f, 0.55f, a));
                 }
             }
 
@@ -1236,10 +1430,10 @@ namespace InvisibleMaze
 
         void DrawLobby(float u, float w, string roleName, Color roleColor)
         {
-            if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) { ReturnToTitle(); return; }
+            if (Btn(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) { ReturnToTitle(); return; }
             DrawDiagnostics(u, w);
             if (!IsHost && net.PeerAddress != null &&
-                GUI.Button(new Rect(w * 0.52f, u * 92, w * 0.44f, u * 6), "IPを入力し直す", smallButton))
+                Btn(new Rect(w * 0.52f, u * 92, w * 0.44f, u * 6), "IPを入力し直す", smallButton))
             {
                 ipInput = net.PeerAddress;
                 net.ClearPeer();
@@ -1263,7 +1457,7 @@ namespace InvisibleMaze
             {
                 Shadowed(new Rect(0, y, w, u * 5), "鬼のスマホに出ているIPを入力", mid, Color.white);
                 ipInput = GUI.TextField(new Rect(w * 0.1f, y + u * 6, w * 0.8f, u * 7), ipInput);
-                if (GUI.Button(new Rect(w * 0.3f, y + u * 15, w * 0.4f, u * 7), "接続", button))
+                if (Btn(new Rect(w * 0.3f, y + u * 15, w * 0.4f, u * 7), "接続", button))
                 {
                     ipInput = MazeNet.NormalizeIp(ipInput); // 全角数字や「。」を直す
                     if (!net.SetPeer(ipInput)) ShowToast("IPアドレスの形がおかしいです（例: 192.168.1.23）");
@@ -1297,7 +1491,7 @@ namespace InvisibleMaze
             if (IsHost)
             {
                 GUI.enabled = CanGoPositioning;
-                if (GUI.Button(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "次へ（スタート地点へ）", button)) HostGoPositioning();
+                if (Btn(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "次へ（スタート地点へ）", button)) HostGoPositioning();
                 GUI.enabled = true;
             }
             else if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼が「次へ」を押すのを\n待っています", mid, Color.white);
@@ -1353,14 +1547,14 @@ namespace InvisibleMaze
             if (IsHost)
             {
                 GUI.enabled = CanHostStart;
-                if (GUI.Button(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "スタート（迷路が出ます）", button)) HostStart();
+                if (Btn(new Rect(w * 0.15f, u * 81, w * 0.7f, u * 9), "スタート（迷路が出ます）", button)) HostStart();
                 GUI.enabled = true;
-                if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 迷路の確認に戻る", smallButton)) HostBackToSetup();
+                if (Btn(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 迷路の確認に戻る", smallButton)) HostBackToSetup();
             }
             else
             {
                 if (connected) Shadowed(new Rect(0, u * 81, w, u * 9), "鬼がスタートするのを\n待っています", mid, Color.white);
-                if (GUI.Button(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) ReturnToTitle();
+                if (Btn(new Rect(w * 0.04f, u * 92, w * 0.44f, u * 6), "◀ 役を選び直す", smallButton)) ReturnToTitle();
             }
         }
 
@@ -1433,13 +1627,13 @@ namespace InvisibleMaze
             GUI.color = Color.white;
             string sizeText = pendingRecreate ? $"マーカーの大きさ: {markerWidth * 100f:0}cm（反映中…）" : $"マーカーの大きさ: {markerWidth * 100f:0}cm";
             Shadowed(new Rect(x0, u * 74, w * 0.6f, u * 6), sizeText, statusStyle, Color.cyan);
-            if (GUI.Button(new Rect(w * 0.64f, u * 74, w * 0.15f, u * 6), "－", button)) ChangeMarkerWidth(-0.01f);
-            if (GUI.Button(new Rect(w * 0.81f, u * 74, w * 0.15f, u * 6), "＋", button)) ChangeMarkerWidth(+0.01f);
+            if (Btn(new Rect(w * 0.64f, u * 74, w * 0.15f, u * 6), "－", button)) ChangeMarkerWidth(-0.01f);
+            if (Btn(new Rect(w * 0.81f, u * 74, w * 0.15f, u * 6), "＋", button)) ChangeMarkerWidth(+0.01f);
             Shadowed(new Rect(x0, u * 80.5f, w * 0.9f, u * 6.5f),
                 "マーカーの一辺を定規で測って合わせてください（iPadに表示する場合は特に）。距離が実際と大きく違うときは、大きさが合っていません。",
                 diagStyle, Color.white);
 
-            if (GUI.Button(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ 戻る", button)) markerCheck = false;
+            if (Btn(new Rect(w * 0.25f, u * 88, w * 0.5f, u * 8), "◀ 戻る", button)) markerCheck = false;
         }
 
         /// <summary>迷路の設定画面：大きさ・マス数・制限時間を変える（保存され、鬼になったときに使われる）</summary>
@@ -1458,8 +1652,8 @@ namespace InvisibleMaze
                 Shadowed(new Rect(x0, y, w * 0.6f, u * 5), label, statusStyle, Color.white);
                 Shadowed(new Rect(x0, y + u * 4.5f, w * 0.6f, u * 5), value, mid, Color.cyan);
                 if (!string.IsNullOrEmpty(sub)) Shadowed(new Rect(x0, y + u * 8.5f, w * 0.6f, u * 3), sub, diagStyle, new Color(0.8f, 0.9f, 1f));
-                if (GUI.Button(new Rect(w * 0.62f, y + u * 2, w * 0.15f, u * 7), "－", button)) { minus(); changed = true; }
-                if (GUI.Button(new Rect(w * 0.80f, y + u * 2, w * 0.15f, u * 7), "＋", button)) { plus(); changed = true; }
+                if (Btn(new Rect(w * 0.62f, y + u * 2, w * 0.15f, u * 7), "－", button)) { minus(); changed = true; }
+                if (Btn(new Rect(w * 0.80f, y + u * 2, w * 0.15f, u * 7), "＋", button)) { plus(); changed = true; }
                 y += rowH;
             }
 
@@ -1479,7 +1673,7 @@ namespace InvisibleMaze
                 "おすすめ：5m・5×5（通路1m）。簡単すぎたら、広さはそのままでマス数を6に。広い場所なら 6m・6×6。\n迷路を大きくしたら、制限時間も少し延ばすとバランスが取りやすいです。\n鬼ごっこでは、鬼のスマホの設定が逃げる役にも使われます。",
                 diagStyle, Color.white);
 
-            if (GUI.Button(new Rect(w * 0.25f, u * 86, w * 0.5f, u * 8), "◀ 戻る", button)) mazeSettings = false;
+            if (Btn(new Rect(w * 0.25f, u * 86, w * 0.5f, u * 8), "◀ 戻る", button)) mazeSettings = false;
         }
 
         const string MarkerWidthPrefKey = "MarkerWidthMeters";
@@ -1522,7 +1716,7 @@ namespace InvisibleMaze
             else Shadowed(new Rect(0, u * 1, w, u * 8), FormatTime(timeLeft), big, timeLeft < 10f ? Color.red : Color.white);
             Shadowed(new Rect(u * 2, u * 1, w, u * 4), roleName, small, roleColor);
             bool confirming = Time.time < abortConfirmUntil;
-            if (GUI.Button(new Rect(w * 0.76f, u * 1.5f, w * 0.2f, u * 5), confirming ? "本当に？" : "中断", smallButton))
+            if (Btn(new Rect(w * 0.76f, u * 1.5f, w * 0.2f, u * 5), confirming ? "本当に？" : "中断", smallButton))
             {
                 AbortPressed();
                 if (role == Role.None) return; // タイトルに戻ったので、この先は描かない
@@ -1532,23 +1726,32 @@ namespace InvisibleMaze
                 Shadowed(new Rect(0, u * 10, w, u * 5), $"俯瞰中  あと {overviewUntil - Time.time:0.0} 秒", mid, Color.cyan);
 
             // アイテム：①ボタンで照準を出す → ②狙って画面をタップで実行
-            float bw = w * 0.42f, bh = u * 8, by = h - u * 22;
+            // アイテムのボタンは2行×2列（上：ハンマー・壁、下：煙幕・トラップ）
+            float bw = w * 0.42f, bh = u * 7, by = h - u * 30, by2 = h - u * 22;
             if (aiming == Aim.None)
             {
-                GUI.enabled = hammers > 0 && mazeRoot != null;
-                if (GUI.Button(new Rect(w * 0.05f, by, bw, bh), $"ハンマー ×{hammers}\n狙って壁を壊す", button)) StartAiming(Aim.Hammer);
-                GUI.enabled = wallItems > 0 && mazeRoot != null;
-                if (GUI.Button(new Rect(w * 0.53f, by, bw, bh), $"壁 ×{wallItems}\n狙って壁を作る", button)) StartAiming(Aim.Wall);
+                void ItemButton(float x, float y, Aim a, string action)
+                {
+                    GUI.enabled = ItemCount(a) > 0 && mazeRoot != null && !passThrough;
+                    if (Btn(new Rect(x, y, bw, bh), $"{ItemName(a)} ×{ItemCount(a)}\n{action}", button)) StartAiming(a);
+                }
+                ItemButton(w * 0.05f, by, Aim.Hammer, "狙って壁を壊す");
+                ItemButton(w * 0.53f, by, Aim.Wall, "狙って壁を作る");
+                ItemButton(w * 0.05f, by2, Aim.Smoke, "相手の画面を隠す");
+                ItemButton(w * 0.53f, by2, Aim.Trap, "狙って罠を置く");
                 GUI.enabled = true;
             }
             else
             {
                 bool valid = GetAimTarget(aiming, out _, out var reason);
                 DrawReticle(w, h, u, valid ? new Color(0.3f, 1f, 0.4f) : new Color(1f, 0.35f, 0.3f));
-                string guide = valid ? (aiming == Aim.Hammer ? "画面をタップして壁を壊す" : "画面をタップしてここに壁を作る") : reason;
+                string guide = !valid ? reason
+                             : aiming == Aim.Hammer ? "画面をタップして壁を壊す"
+                             : aiming == Aim.Wall ? "画面をタップしてここに壁を作る"
+                             : "画面をタップしてここに罠を置く";
                 Shadowed(new Rect(w * 0.05f, h * 0.5f + u * 9, w * 0.9f, u * 8), guide, mid, valid ? Color.white : new Color(1f, 0.75f, 0.6f));
 
-                if (GUI.Button(new Rect(w * 0.3f, by, w * 0.4f, bh), "キャンセル", button)) aiming = Aim.None;
+                if (Btn(new Rect(w * 0.3f, by, w * 0.4f, bh), "キャンセル", button)) aiming = Aim.None;
                 // ボタン以外の場所をタップしたら実行（ボタンが押されたときは、そのイベントは使用済みになっている）
                 var ev = Event.current;
                 if (aiming != Aim.None && ev.type == EventType.MouseUp)
@@ -1617,12 +1820,79 @@ namespace InvisibleMaze
             return tex;
         }
 
+        /// <summary>
+        /// 影つきの文字。文字が枠に入りきらず切れないよう、自動で調整する：
+        /// ・折り返す文字：少し小さくしても入らなければ、枠の高さを中身に合わせて広げる
+        /// ・1行の文字：幅に収まるまで文字を小さくする（最小で元の55%）。それでも入らなければ折り返す
+        /// ・枠からはみ出しても切らずに表示する
+        /// </summary>
         static void Shadowed(Rect r, string text, GUIStyle style, Color color)
         {
-            style.normal.textColor = Color.black;
+            int origSize = style.fontSize;
+            bool origWrap = style.wordWrap;
+            var origClip = style.clipping;
+            style.clipping = TextClipping.Overflow;
+            r = FitText(r, text, style);
+
+            style.normal.textColor = new Color(0f, 0f, 0f, color.a);
             GUI.Label(new Rect(r.x + 2, r.y + 2, r.width, r.height), text, style);
             style.normal.textColor = color;
             GUI.Label(r, text, style);
+
+            style.fontSize = origSize;
+            style.wordWrap = origWrap;
+            style.clipping = origClip;
+        }
+
+        static Rect FitText(Rect r, string text, GUIStyle style)
+        {
+            if (string.IsNullOrEmpty(text) || style.fontSize <= 0) return r;
+            var c = new GUIContent(text);
+            int orig = style.fontSize;
+            if (style.wordWrap)
+            {
+                int min = Mathf.Max(8, (int)(orig * 0.75f));
+                while (style.fontSize > min && style.CalcHeight(c, r.width) > r.height) style.fontSize--;
+                float need = style.CalcHeight(c, r.width);
+                if (need > r.height) r.height = need;
+            }
+            else
+            {
+                int min = Mathf.Max(8, (int)(orig * 0.55f));
+                var size = style.CalcSize(c);
+                while (style.fontSize > min && (size.x > r.width || size.y > r.height * 1.1f))
+                {
+                    style.fontSize--;
+                    size = style.CalcSize(c);
+                }
+                if (size.x > r.width)
+                {
+                    style.wordWrap = true;
+                    r.height = Mathf.Max(r.height, style.CalcHeight(c, r.width));
+                }
+            }
+            return r;
+        }
+
+        /// <summary>ボタン。文字がボタンに入りきらないときは、入るまで文字を小さくする</summary>
+        static bool Btn(Rect r, string text, GUIStyle style)
+        {
+            int orig = style.fontSize;
+            if (orig > 0)
+            {
+                var c = new GUIContent(text);
+                int min = Mathf.Max(8, (int)(orig * 0.55f));
+                var size = style.CalcSize(c);
+                float maxW = r.width - 6f, maxH = r.height - 2f;
+                while (style.fontSize > min && (size.x > maxW || size.y > maxH))
+                {
+                    style.fontSize--;
+                    size = style.CalcSize(c);
+                }
+            }
+            bool pressed = GUI.Button(r, text, style);
+            style.fontSize = orig;
+            return pressed;
         }
 
         static string FormatTime(float t)
