@@ -667,17 +667,16 @@ namespace InvisibleMaze
                     trappedUntil = Time.time + trapDuration;
                 }
             }
-            // デモでは、自分の罠を置いて2秒たったら自分で踏めるようにする
-            if (IsDemo)
+            // 自分の罠も踏むと発動する（置いた直後に足元で発動しないよう、置いてから2秒たってから）。
+            // 踏んだ罠は消え、次の送信で相手の画面からも消える
+            foreach (var t in myTraps.ToArray())
             {
-                foreach (var t in myTraps.ToArray())
+                if (Time.time - t.placedTime < 2f) continue;
+                if (Vector2.Distance(me, t.pos) <= trapRadius)
                 {
-                    if (Time.time - t.placedTime < 2f) continue;
-                    if (Vector2.Distance(me, t.pos) <= trapRadius)
-                    {
-                        RemoveMyTrap(t.id);
-                        trappedUntil = Time.time + trapDuration;
-                    }
+                    RemoveMyTrap(t.id);
+                    trappedUntil = Time.time + trapDuration;
+                    ShowToast("自分の罠にかかった！");
                 }
             }
         }
