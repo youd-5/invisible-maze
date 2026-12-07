@@ -273,6 +273,35 @@ namespace InvisibleMaze
             }
         }
 
+        /// <summary>
+        /// 点aから点bへの線分(XZ)が、どれかの壁を横切るか（見通しの判定用）。
+        /// スラブ法で、線分と各壁の長方形が交わるかを調べる。
+        /// </summary>
+        public bool SegmentHitsWall(Vector2 a, Vector2 b)
+        {
+            var d = b - a;
+            foreach (var w in walls)
+            {
+                Vector2 min = w.center - w.size * 0.5f;
+                Vector2 max = w.center + w.size * 0.5f;
+                float tMin = 0f, tMax = 1f;
+                if (!Slab(a.x, d.x, min.x, max.x, ref tMin, ref tMax)) continue;
+                if (!Slab(a.y, d.y, min.y, max.y, ref tMin, ref tMax)) continue;
+                return true;
+            }
+            return false;
+        }
+
+        static bool Slab(float p, float d, float min, float max, ref float tMin, ref float tMax)
+        {
+            if (Mathf.Abs(d) < 1e-6f) return p >= min && p <= max;
+            float t1 = (min - p) / d, t2 = (max - p) / d;
+            if (t1 > t2) { var tmp = t1; t1 = t2; t2 = tmp; }
+            tMin = Mathf.Max(tMin, t1);
+            tMax = Mathf.Min(tMax, t2);
+            return tMin <= tMax;
+        }
+
         /// <summary>点(XZ)が、半径radiusぶん膨らませた壁のどれかに入っているか</summary>
         public bool IsInsideWall(Vector2 p, float radius)
         {

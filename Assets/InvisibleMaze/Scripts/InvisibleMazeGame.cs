@@ -254,7 +254,7 @@ namespace InvisibleMaze
             if (!justRecognized || role == Role.None) return;
 
             if (behaviour == startTarget) SetAnchor(startTarget.transform.position, startTarget.transform.forward);
-            else if (behaviour == runnerTarget) OnRunnerMarker();
+            else if (behaviour == runnerTarget) { /* 見通しの判定が要るので Update() で毎フレーム調べる */ }
             else if (behaviour == hammerTarget) OnItemMarker("hammer");
             else if (behaviour == wallItemTarget) OnItemMarker("wall");
             else if (behaviour is ImageTargetBehaviour it && overviewTargets.TryGetValue(it, out var label)) OnOverviewMarker(label);
@@ -268,9 +268,28 @@ namespace InvisibleMaze
             anchorFwd = fwd;
         }
 
-        void OnRunnerMarker()
+        float nextBlockedToastTime;
+
+        /// <summary>
+        /// 鬼がRUNNERマーカーを捉えているときに呼ぶ。鬼のスマホとマーカーの間に迷路の壁があれば捕まえられない。
+        /// マーカーを映し続けている間は毎フレーム呼ばれるので、回り込んで見通しが通った瞬間に捕まえられる。
+        /// </summary>
+        void TryCatchRunner(bool ignoreWalls = false)
         {
             if (role != Role.Oni || phase != Phase.Playing) return;
+            if (!ignoreWalls && mazeRoot != null && layout != null && runnerTarget != null)
+            {
+                var marker = mazeRoot.InverseTransformPoint(runnerTarget.transform.position);
+                if (layout.SegmentHitsWall(PlayerLocalXZ(), new Vector2(marker.x, marker.z)))
+                {
+                    if (Time.time >= nextBlockedToastTime)
+                    {
+                        ShowToast("壁の向こうにいるので捕まえられません", 1.5f);
+                        nextBlockedToastTime = Time.time + 2f;
+                    }
+                    return;
+                }
+            }
             phase = Phase.OniWin; // 次の送信で逃げる役にも伝わる
             EndRoundLocal();
         }
@@ -373,6 +392,11 @@ namespace InvisibleMaze
 
             if (phase == Phase.Playing && mazeRoot != null) UpdateWallCheck();
             else if (insideWall) StopBuzzer();
+
+            // 鬼：RUNNERマーカーを捉えている間、壁越しでなければ捕まえる
+            if (IsHost && phase == Phase.Playing && runnerTarget != null &&
+                runnerTarget.TargetStatus.Status == Status.TRACKED)
+                TryCatchRunner();
 
             remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
             UpdatePreview();
@@ -696,7 +720,7 @@ namespace InvisibleMaze
             if (kb.oKey.wasPressedThisFrame) OnOverviewMarker("DEBUG");
             if (kb.hKey.wasPressedThisFrame) OnItemMarker("hammer");
             if (kb.wKey.wasPressedThisFrame) OnItemMarker("wall");
-            if (kb.cKey.wasPressedThisFrame) OnRunnerMarker();
+            if (kb.cKey.wasPressedThisFrame) TryCatchRunner(ignoreWalls: true);
 #endif
         }
 
