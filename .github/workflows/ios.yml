@@ -8,6 +8,10 @@ on:
     branches: [main]
     paths: ['Assets/**', 'Packages/**', 'ProjectSettings/**', '.github/workflows/**']
 
+env:
+  UNITY_VERSION: 6000.3.24f1
+  UNITY_CHANGESET: 4e7b9b5b6244
+
 concurrency:
   group: ios-build
   cancel-in-progress: true
@@ -49,19 +53,45 @@ jobs:
           perl -pi -e 's/^(\s*ufoLicenseKey:).*$/$1 $ENV{VUFORIA_LICENSE_KEY}/' Assets/Resources/VuforiaConfiguration.asset
           grep -c "ufoLicenseKey: ." Assets/Resources/VuforiaConfiguration.asset
 
+      # Unity Hub 4 は headless install に非対応なので、公式インストーラー(pkg)で直接入れる。
+      # /Applications/Unity/Hub/Editor/<version> に置いておくと、unity-builder はインストールを省略する。
+      - name: Restore Unity Editor
+        id: unity-editor
+        uses: actions/cache@v4
+        with:
+          path: /Applications/Unity/Hub/Editor/${{ env.UNITY_VERSION }}
+          key: unity-editor-macos-arm64-${{ env.UNITY_VERSION }}-ios
+
+      - name: Install Unity Editor + iOS Build Support
+        if: steps.unity-editor.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          B="https://download.unity3d.com/download_unity/${UNITY_CHANGESET}"
+          curl -fsSL -o "$RUNNER_TEMP/editor.pkg" "$B/MacEditorInstallerArm64/Unity-${UNITY_VERSION}.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/editor.pkg" -target /
+          rm "$RUNNER_TEMP/editor.pkg"
+          curl -fsSL -o "$RUNNER_TEMP/ios.pkg" "$B/MacEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-${UNITY_VERSION}.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/ios.pkg" -target /
+          rm "$RUNNER_TEMP/ios.pkg"
+          DEST="/Applications/Unity/Hub/Editor/${UNITY_VERSION}"
+          sudo mkdir -p "$DEST"
+          sudo mv /Applications/Unity/Unity.app "$DEST/"
+          if [ -d /Applications/Unity/PlaybackEngines ]; then sudo mv /Applications/Unity/PlaybackEngines "$DEST/"; fi
+          sudo chown -R "$(whoami)" /Applications/Unity
+          ls "$DEST" "$DEST/PlaybackEngines" || true
+          df -h /
+
       - uses: game-ci/unity-builder@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         with:
+          unityVersion: ${{ env.UNITY_VERSION }}
           targetPlatform: iOS
           buildName: InvisibleMaze
           buildMethod: InvisibleMaze.EditorTools.CIBuild.BuildIOS
           allowDirtyBuild: true
-          cacheUnityInstallationOnMac: true
-          # Unity Hub 4 は headless install に非対応のため 3.x を使う
-          unityHubVersionOnMac: 3.12.1
 
       - name: Build app with Xcode (no code signing)
         shell: bash   # pipefail を有効にして xcodebuild の失敗を拾う
