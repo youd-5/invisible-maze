@@ -15,7 +15,7 @@ namespace InvisibleMaze
     /// ・最初に役（鬼 / 逃げる役）を選び、同じWi-Fiで2台をつなぐ（逃げる役が鬼のIPを入力）
     /// ・スタートマーカーを読む → その場所に迷路が出る（以降ずっと見える）。迷路の形は鬼のスマホが決める
     /// ・2人とも迷路を置けたら、鬼が「スタート」→ 3秒後に開始。制限時間1分
-    /// ・俯瞰マーカー → 迷路を真上から見た図に、自分・相手の位置と相手までのルートを数秒表示
+    /// ・俯瞰マーカー → 迷路を真上から見た図に、自分・相手の位置を数秒表示
     /// ・アイテムマーカー → ハンマー（目の前の壁を壊す）/ 壁（目の前に壁を作る）が手に入る
     /// ・スマホが壁の中に入る → ブザー＋振動
     /// ・鬼が逃げる役の背中のマーカーを読む → 鬼の勝ち。時間切れ → 逃げる役の勝ち
@@ -65,7 +65,7 @@ namespace InvisibleMaze
         public Color wallColor = new Color(0.55f, 0.75f, 0.95f, 1f);
         public Color overviewBackground = new Color(0.08f, 0.1f, 0.15f, 1f);
         [Tooltip("迷路を描くレイヤー（ARカメラと俯瞰カメラの両方に映る）")] public int mazeLayer = 29;
-        [Tooltip("俯瞰図にだけ映すもの（床・位置・ルート）のレイヤー")] public int overviewOnlyLayer = 30;
+        [Tooltip("俯瞰図にだけ映すもの（床・位置）のレイヤー")] public int overviewOnlyLayer = 30;
 
         [Header("デバッグ")]
         [Tooltip("相手がいなくても鬼がスタートできる（エディタでの確認用）")] public bool allowSoloStart = false;
@@ -101,9 +101,8 @@ namespace InvisibleMaze
 
         // --- 俯瞰図・目印 ---
         Transform myIcon, remoteIcon, previewBar;
-        readonly List<Transform> routeSegments = new List<Transform>();
         Renderer previewRenderer;
-        Material wallMat, floorMat, meMat, oniMat, runnerMat, routeMat, hammerPreviewMat, wallPreviewMat;
+        Material wallMat, floorMat, meMat, oniMat, runnerMat, hammerPreviewMat, wallPreviewMat;
         Camera cam, overviewCam;
         float overviewUntil;
 
@@ -143,7 +142,6 @@ namespace InvisibleMaze
             meMat = Make(new Color(1f, 0.85f, 0.1f));
             oniMat = Make(new Color(1f, 0.2f, 0.2f));
             runnerMat = Make(new Color(0.2f, 0.9f, 0.5f));
-            routeMat = Make(new Color(1f, 1f, 1f));
             hammerPreviewMat = Make(new Color(1f, 0.3f, 0.1f));
             wallPreviewMat = Make(new Color(0.2f, 1f, 0.4f));
 
@@ -530,7 +528,6 @@ namespace InvisibleMaze
         void BuildMazeObjects()
         {
             if (mazeRoot != null) Destroy(mazeRoot.gameObject);
-            routeSegments.Clear();
             mazeRoot = new GameObject("MazeRoot").transform;
             wallsRoot = new GameObject("Walls").transform;
             wallsRoot.SetParent(mazeRoot, false);
@@ -640,32 +637,22 @@ namespace InvisibleMaze
             previewBar.localScale = alongX ? new Vector3(len, 0.06f, 0.12f) : new Vector3(0.12f, 0.06f, len);
         }
 
-        /// <summary>俯瞰カメラを迷路の真上に置き、自分・相手・ルートを描く</summary>
+        /// <summary>俯瞰カメラを迷路の真上に置き、自分と相手の位置を描く</summary>
         void UpdateOverview()
         {
             bool show = mazeRoot != null && (OverviewActive || Ended);
             overviewCam.enabled = show;
             if (myIcon != null) myIcon.gameObject.SetActive(show);
             if (remoteIcon != null) remoteIcon.gameObject.SetActive(show && net.Connected);
-            if (!show) { SetRouteVisible(0); return; }
+            if (!show) return;
 
+            // 自分と相手の位置だけを描く（どの道が近いかはプレイヤー自身が考える）
             float iconY = wallHeight + 0.3f;
             var me = PlayerLocalXZ();
             myIcon.localPosition = new Vector3(me.x, iconY, me.y);
             myIcon.localRotation = Quaternion.Euler(0, PlayerYaw(), 0);
             remoteIcon.localPosition = new Vector3(remotePosSmooth.x, iconY, remotePosSmooth.y);
             remoteIcon.localRotation = Quaternion.Euler(0, remoteYaw, 0);
-
-            // 自分 → 相手 の最短ルート
-            if (net.Connected)
-            {
-                var cellsPath = layout.FindPath(layout.CellOf(me), layout.CellOf(remotePosSmooth));
-                var pts = new List<Vector2> { me };
-                pts.AddRange(cellsPath.Select(c => layout.CellCenter(c)));
-                pts.Add(remotePosSmooth);
-                DrawRoute(pts, wallHeight + 0.15f);
-            }
-            else SetRouteVisible(0);
 
             // 迷路の中心の真上から、迷路の奥が画面の上になるように見下ろす
             float W = layout.Width;
@@ -678,28 +665,6 @@ namespace InvisibleMaze
             overviewCam.orthographicSize = Mathf.Max(half, half / aspect);
         }
 
-        void DrawRoute(List<Vector2> pts, float y)
-        {
-            int n = pts.Count - 1;
-            while (routeSegments.Count < n)
-                routeSegments.Add(AddBlock(mazeRoot, "Route", PrimitiveType.Cube, overviewOnlyLayer, routeMat, Vector3.zero, Vector3.one).transform);
-            for (int i = 0; i < n; i++)
-            {
-                var a = pts[i];
-                var b = pts[i + 1];
-                var d = b - a;
-                var seg = routeSegments[i];
-                seg.localPosition = new Vector3((a.x + b.x) * 0.5f, y, (a.y + b.y) * 0.5f);
-                seg.localRotation = Quaternion.Euler(0, Mathf.Atan2(d.x, d.y) * Mathf.Rad2Deg, 0);
-                seg.localScale = new Vector3(0.1f, 0.02f, d.magnitude + 0.1f);
-            }
-            SetRouteVisible(n);
-        }
-
-        void SetRouteVisible(int n)
-        {
-            for (int i = 0; i < routeSegments.Count; i++) routeSegments[i].gameObject.SetActive(i < n);
-        }
 
         Vector2 PlayerLocalXZ()
         {
