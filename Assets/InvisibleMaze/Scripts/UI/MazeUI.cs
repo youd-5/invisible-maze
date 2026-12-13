@@ -140,8 +140,7 @@ namespace InvisibleMaze
             backText = null;
             if (backLabel != null)
             {
-                var back = UiKit.TextButton(row, backLabel, out backText, "back", UiTheme.Caption + 2, UiTheme.SubText);
-                back.onClick.AddListener(() => Fire(backAct));
+                UiKit.Pill(row, backLabel, "back", out backText).onClick.AddListener(() => Fire(backAct));
             }
             UiKit.Spacer(row, -1f, 1f);
             return new RoleChip(row);
@@ -149,8 +148,8 @@ namespace InvisibleMaze
 
         static Text ScreenTitle(Transform column, string text, string step = null)
         {
-            if (step != null) UiKit.Label(column, step, UiTheme.Caption, UiTheme.SubText);
-            return UiKit.Label(column, text, UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
+            if (step != null) UiKit.Shadowed(UiKit.Label(column, step, UiTheme.Caption, UiTheme.SubText));
+            return UiKit.Shadowed(UiKit.Label(column, text, UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true));
         }
 
         // ---- タイトル ----
@@ -166,9 +165,12 @@ namespace InvisibleMaze
             UiKit.Shadowed(mark);
 
             var bottom = BottomColumn(s, 22f);
-            UiKit.Label(bottom, "役を選ぶ", UiTheme.Caption, UiTheme.SubText);
-            RoleCard(bottom, "鬼", UiTheme.Oni, UiAct.RoleOni);
-            RoleCard(bottom, "逃げる役", UiTheme.Runner, UiAct.RoleRunner);
+            UiKit.Shadowed(UiKit.Label(bottom, "役を選ぶ", UiTheme.Caption, UiTheme.SubText));
+            // 2つの役は同じ大きさで横に並べる（上下で差がつかないように）
+            var roles = UiKit.Node("Roles", bottom);
+            UiKit.Horizontal(roles.gameObject, 24f, null, TextAnchor.MiddleCenter).childForceExpandWidth = true;
+            RoleCard(roles, "鬼", UiTheme.Oni, UiAct.RoleOni);
+            RoleCard(roles, "逃げる役", UiTheme.Runner, UiAct.RoleRunner);
             UiKit.Spacer(bottom, 8f);
 
             var links = UiKit.Node("Links", bottom);
@@ -178,7 +180,7 @@ namespace InvisibleMaze
             LinkButton(links, "配置係", UiAct.RolePlacer);
             LinkButton(links, "マーカー確認", UiAct.OpenMarkerCheck);
             LinkButton(links, "迷路の設定", UiAct.OpenSettings);
-            titleSummary = UiKit.Label(bottom, "", UiTheme.Caption, UiTheme.SubText, TextAnchor.MiddleCenter);
+            titleSummary = UiKit.Shadowed(UiKit.Label(bottom, "", UiTheme.Caption, UiTheme.SubText, TextAnchor.MiddleCenter));
         }
 
         void RoleCard(Transform parent, string label, Color color, UiAct act)
@@ -193,18 +195,17 @@ namespace InvisibleMaze
             cb.highlightedColor = cb.selectedColor = Color.white;
             b.colors = cb;
             rt.gameObject.AddComponent<PressScale>();
-            UiKit.Horizontal(rt.gameObject, 28f, new RectOffset(48, 40, 0, 0), TextAnchor.MiddleLeft);
-            UiKit.Size(rt, -1f, 196f);
-            UiKit.Icon(rt, "dot", color, 40f);
-            UiKit.Label(rt, label, UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
-            UiKit.Spacer(rt, -1f, 1f);
-            UiKit.Icon(rt, "next", UiTheme.SubText, 40f);
+            UiKit.Vertical(rt.gameObject, 36f, new RectOffset(24, 24, 0, 0), TextAnchor.MiddleCenter);
+            UiKit.Size(rt, -1f, 420f, 1f);
+            UiKit.Icon(rt, "dot", color, 64f);
+            UiKit.Label(rt, label, UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleCenter, true);
             b.onClick.AddListener(() => Fire(act));
         }
 
         void LinkButton(Transform parent, string label, UiAct act)
         {
-            var b = UiKit.TextButton(parent, label, out _, null, UiTheme.Caption, UiTheme.Text, TextAnchor.MiddleCenter);
+            var b = UiKit.TextButton(parent, label, out var t, null, UiTheme.Caption, UiTheme.Text, TextAnchor.MiddleCenter);
+            UiKit.Shadowed(t);
             b.onClick.AddListener(() => Fire(act));
         }
 
@@ -252,7 +253,7 @@ namespace InvisibleMaze
             var top = TopColumn(s, 20f);
             Header(top, "戻る", UiAct.CloseSub, out _);
             ScreenTitle(top, "マーカー確認");
-            vuforiaLine = UiKit.Label(top, "", UiTheme.Caption, UiTheme.SubText);
+            vuforiaLine = UiKit.Shadowed(UiKit.Label(top, "", UiTheme.Caption, UiTheme.SubText));
             markerRowsParent = UiKit.Card(top, 4f);
             markerError = UiKit.Label(top, "", UiTheme.Caption, UiTheme.Danger);
 
@@ -297,43 +298,62 @@ namespace InvisibleMaze
             lobbyChip = Header(top, "役を選び直す", UiAct.ToTitle, out _);
             ScreenTitle(top, "迷路の確認と接続", "1 / 2");
 
-            var hc = UiKit.Card(top, 6f);
+            // 鬼：自分のIPアドレスを大きく見せる。番号と説明の間は線で区切る
+            var hc = UiKit.Card(top, 16f);
             hostCard = hc.gameObject;
             UiKit.Label(hc, "このスマホのIPアドレス", UiTheme.Caption, UiTheme.SubText);
-            hostIp = UiKit.Label(hc, "", UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
+            hostIp = IpNumber(hc);
+            UiKit.Spacer(hc, 2f);
+            UiKit.Divider(hc);
+            UiKit.Spacer(hc, 2f);
             UiKit.Label(hc, "逃げる役のスマホに、この番号を入力してもらいます", UiTheme.Caption, UiTheme.SubText);
             hostOther = UiKit.Label(hc, "", UiTheme.Caption, UiTheme.SubText);
 
-            var ic = UiKit.Card(top, 16f);
+            // 逃げる役：鬼のIPアドレスを入力する
+            var ic = UiKit.Card(top, 20f);
             ipCard = ic.gameObject;
             UiKit.Label(ic, "鬼のスマホに出ているIPアドレス", UiTheme.Caption, UiTheme.SubText);
             ipField = UiKit.Input(ic, "192.168.1.23");
 
-            var pc = UiKit.Card(top, 4f);
+            // 逃げる役：入力したIPアドレス（鬼の画面と同じ見せ方）
+            var pc = UiKit.Card(top, 16f);
             peerCard = pc.gameObject;
-            UiKit.Label(pc, "接続先", UiTheme.Caption, UiTheme.SubText);
+            UiKit.Label(pc, "接続先（鬼のIPアドレス）", UiTheme.Caption, UiTheme.SubText);
+            peerText = IpNumber(pc);
             var peerRow = UiKit.Node("PeerRow", pc);
-            UiKit.Horizontal(peerRow.gameObject, 12f, null, TextAnchor.MiddleLeft);
-            peerText = UiKit.Label(peerRow, "", UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
-            UiKit.Size(peerText, -1f, -1f, 1f);
-            UiKit.TextButton(peerRow, "入力し直す", out _, null, UiTheme.Caption, UiTheme.SubText).onClick.AddListener(() => Fire(UiAct.ReenterIp));
+            UiKit.Horizontal(peerRow.gameObject, 0f, null, TextAnchor.MiddleLeft);
+            UiKit.Pill(peerRow, "入力し直す", null, out _, 80f, UiTheme.Control, UiTheme.Caption)
+                .onClick.AddListener(() => Fire(UiAct.ReenterIp));
 
             var rowsCard = UiKit.Card(top, 4f);
             for (int i = 0; i < 3; i++) lobbyRows.Add(new RowView(rowsCard));
-            lobbyObstacle = UiKit.Label(top, "迷路が出る範囲に、机や柱などの障害物がないか確かめてください", UiTheme.Caption, UiTheme.SubText);
+            lobbyObstacle = UiKit.Shadowed(UiKit.Label(top, "迷路が出る範囲に、机や柱などの障害物がないか確かめてください", UiTheme.Caption, UiTheme.SubText));
 
-            var diagToggle = UiKit.TextButton(top, "診断情報", out _, null, UiTheme.Caption, UiTheme.Faint);
+            var diagToggle = UiKit.TextButton(top, "診断情報", out var diagLabel, null, UiTheme.Caption, UiTheme.SubText);
+            UiKit.Shadowed(diagLabel);
             diagToggle.onClick.AddListener(() => Fire(UiAct.ToggleDiagnostics));
             var dc = UiKit.Card(top);
             diagCard = dc.gameObject;
             diagText = UiKit.Label(dc, "", 26, UiTheme.SubText);
 
             var bottom = BottomColumn(s);
-            lobbyWaiting = UiKit.Label(bottom, "", UiTheme.Body, UiTheme.SubText, TextAnchor.MiddleCenter);
+            lobbyWaiting = UiKit.Shadowed(UiKit.Label(bottom, "", UiTheme.Body, UiTheme.SubText, TextAnchor.MiddleCenter));
             connectButton = UiKit.Primary(bottom, "接続", out connectText);
             connectButton.onClick.AddListener(() => Fire(UiAct.Connect));
             nextButton = UiKit.Primary(bottom, "次へ（スタート地点へ）", out nextText);
             nextButton.onClick.AddListener(() => Fire(UiAct.Next));
+        }
+
+        /// <summary>IPアドレスの数字：大きく太く。長い番号は枠に収まるよう小さくなる</summary>
+        static Text IpNumber(Transform parent)
+        {
+            var t = UiKit.Label(parent, "", 92, UiTheme.Text, TextAnchor.MiddleLeft, true);
+            t.horizontalOverflow = HorizontalWrapMode.Wrap;
+            t.resizeTextForBestFit = true;
+            t.resizeTextMinSize = UiTheme.Body;
+            t.resizeTextMaxSize = 92;
+            UiKit.Size(t, -1f, 112f);
+            return t;
         }
 
         public string IpText
@@ -385,6 +405,7 @@ namespace InvisibleMaze
 
         // ---- プレイ中 ----
         RoleChip playChip;
+        Image abortIcon;
         Text abortText, timeText, lostText, overviewText, demoText, aimText, overviewStatus, counters;
         GameObject lostRow, overviewPill, demoCard, aimGroup, catcher, itemBar, cancelButton;
         Image reticle;
@@ -410,7 +431,7 @@ namespace InvisibleMaze
             UiKit.Size(bar, -1f, 112f);
             playChip = new RoleChip(bar);
             UiKit.Spacer(bar, -1f, 1f);
-            UiKit.TextButton(bar, "中断", out abortText, null, UiTheme.Caption + 2, UiTheme.SubText).onClick.AddListener(() => Fire(UiAct.Abort));
+            UiKit.Pill(bar, "中断", "close", out abortText, out abortIcon).onClick.AddListener(() => Fire(UiAct.Abort));
 
             timeText = UiKit.Label(top, "", UiTheme.Display, UiTheme.Text, TextAnchor.MiddleCenter, true);
             UiKit.Shadowed(timeText);
@@ -460,7 +481,7 @@ namespace InvisibleMaze
             items[2] = new ItemView(ib, "smoke", "煙幕", () => Fire(UiAct.Item, 3));
             items[3] = new ItemView(ib, "trap", "トラップ", () => Fire(UiAct.Item, 4));
             itemBar = ib.gameObject;
-            var cancel = UiKit.TextButton(bottom, "キャンセル", out _, null, UiTheme.Body, UiTheme.Text, TextAnchor.MiddleCenter);
+            var cancel = UiKit.Pill(bottom, "キャンセル", "close", out _, 128f, null, UiTheme.Body);
             cancel.onClick.AddListener(() => Fire(UiAct.CancelAim));
             cancelButton = cancel.gameObject;
         }
@@ -489,7 +510,7 @@ namespace InvisibleMaze
             resultWaiting = UiKit.Shadowed(UiKit.Label(bottom, "鬼が「もう一度」を押すのを待っています", UiTheme.Body, UiTheme.SubText, TextAnchor.MiddleCenter));
             againButton = UiKit.Primary(bottom, "もう一度", out againText);
             againButton.onClick.AddListener(() => Fire(UiAct.Again));
-            UiKit.TextButton(bottom, "タイトルへ", out _, null, UiTheme.Body, UiTheme.Text, TextAnchor.MiddleCenter)
+            UiKit.Pill(bottom, "タイトルへ", null, out _, 128f, null, UiTheme.Body)
                 .onClick.AddListener(() => Fire(UiAct.ToTitle));
         }
 
@@ -674,7 +695,7 @@ namespace InvisibleMaze
         {
             playChip.Set(s.role);
             abortText.text = s.abortConfirm ? "もう一度押すと中断" : "中断";
-            abortText.color = s.abortConfirm ? UiTheme.Danger : UiTheme.SubText;
+            abortText.color = abortIcon.color = s.abortConfirm ? UiTheme.Danger : UiTheme.Text;
             timeText.gameObject.SetActive(!s.demo);
             timeText.text = s.time;
             timeText.color = s.timeLow ? UiTheme.Danger : UiTheme.Text;

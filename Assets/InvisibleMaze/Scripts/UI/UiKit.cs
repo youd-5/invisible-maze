@@ -10,7 +10,7 @@ namespace InvisibleMaze
     /// <summary>
     /// 画面の見た目の決まり。
     /// ・1つの色に意味は1つだけ：朱＝鬼、緑＝逃げる役、黄＝自分の位置、赤＝危険・エラー
-    /// ・押すべきボタンは白で塗りつぶす。それ以外は文字だけ
+    /// ・押すべきボタンは白で塗りつぶす。戻る・中断などは暗い角丸（Pill）、ほかは文字だけ
     /// ・文字の大きさは「見出し」「本文」「補足」の3段階（数字だけを大きく出す Display は別）
     /// </summary>
     public static class UiTheme
@@ -21,9 +21,9 @@ namespace InvisibleMaze
         public static readonly Color Danger = new Color(1f, 0.12f, 0.12f);
 
         public static readonly Color Text = Color.white;
-        public static readonly Color SubText = new Color(1f, 1f, 1f, 0.62f);
-        public static readonly Color Faint = new Color(1f, 1f, 1f, 0.32f);
-        public static readonly Color Panel = new Color(0.05f, 0.06f, 0.08f, 0.66f);
+        public static readonly Color SubText = new Color(1f, 1f, 1f, 0.78f);
+        public static readonly Color Faint = new Color(1f, 1f, 1f, 0.42f);
+        public static readonly Color Panel = new Color(0.05f, 0.06f, 0.08f, 0.74f);
         public static readonly Color PanelStrong = new Color(0.05f, 0.06f, 0.08f, 0.88f);
         public static readonly Color Control = new Color(1f, 1f, 1f, 0.14f);
         public static readonly Color Divider = new Color(1f, 1f, 1f, 0.1f);
@@ -72,7 +72,7 @@ namespace InvisibleMaze
         public static Sprite Circle => circle != null ? circle : (circle = FromSdf(p => p.magnitude - 0.97f));
 
         /// <summary>
-        /// アイコン：hammer / wall / smoke / trap / check / wait / warn / back / next / minus / plus / arrow / reticle / eye / dot
+        /// アイコン：hammer / wall / smoke / trap / check / wait / warn / back / next / minus / plus / close / arrow / reticle / eye / dot
         /// </summary>
         public static Sprite Icon(string name)
         {
@@ -144,6 +144,10 @@ namespace InvisibleMaze
                 case "plus":
                     f = p => Mathf.Min(Seg(p, new Vector2(-0.55f, 0f), new Vector2(0.55f, 0f), 0.16f),
                                        Seg(p, new Vector2(0f, -0.55f), new Vector2(0f, 0.55f), 0.16f));
+                    break;
+                case "close":
+                    f = p => Mathf.Min(Seg(p, new Vector2(-0.48f, -0.48f), new Vector2(0.48f, 0.48f), 0.17f),
+                                       Seg(p, new Vector2(-0.48f, 0.48f), new Vector2(0.48f, -0.48f), 0.17f));
                     break;
                 case "arrow":
                     f = p => Mathf.Min(Poly(p, new Vector2(0f, 0.92f), new Vector2(-0.66f, 0.12f), new Vector2(0.66f, 0.12f)),
@@ -331,7 +335,8 @@ namespace InvisibleMaze
             t.verticalOverflow = VerticalWrapMode.Overflow;
             t.supportRichText = false;
             t.raycastTarget = false;
-            t.lineSpacing = 1.1f;
+            // 小さい文字ほど行の間を広くとる（日本語の説明文が詰まって見えないように）
+            t.lineSpacing = size <= UiTheme.Caption ? 1.32f : size <= UiTheme.Body ? 1.2f : 1.08f;
             t.text = text;
             return t;
         }
@@ -480,6 +485,31 @@ namespace InvisibleMaze
             return b;
         }
 
+        /// <summary>
+        /// 戻る・中断・キャンセルなど：暗い角丸に白い文字（アイテムのボタンと同じ暗さ）。
+        /// 押すべきボタン（白）より目立たず、文字だけのボタンよりは見つけやすい
+        /// </summary>
+        public static Button Pill(Transform parent, string label, string icon, out Text text, out Image iconImage,
+            float height = 88f, Color? background = null, int size = UiTheme.Caption + 2)
+        {
+            var rt = Node("Pill", parent);
+            var img = Img(rt, UiSprites.Rounded, background ?? UiTheme.PanelStrong, height * 0.5f);
+            img.raycastTarget = true;
+            var b = rt.gameObject.AddComponent<Button>();
+            b.targetGraphic = img;
+            b.colors = Tint(0.6f, new Color(1f, 1f, 1f, 0.4f));
+            rt.gameObject.AddComponent<PressScale>();
+            Horizontal(rt.gameObject, 12f, new RectOffset(icon != null ? 30 : 40, 40, 0, 0), TextAnchor.MiddleCenter);
+            Size(rt, -1f, height);
+            iconImage = icon != null ? Icon(rt, icon, UiTheme.Text, size * 0.72f) : null;
+            text = Label(rt, label, size, UiTheme.Text, TextAnchor.MiddleLeft);
+            return b;
+        }
+
+        public static Button Pill(Transform parent, string label, string icon, out Text text,
+            float height = 88f, Color? background = null, int size = UiTheme.Caption + 2) =>
+            Pill(parent, label, icon, out text, out _, height, background, size);
+
         /// <summary>丸いボタン（＋／－）</summary>
         public static Button RoundButton(Transform parent, string icon)
         {
@@ -500,15 +530,15 @@ namespace InvisibleMaze
         public static InputField Input(Transform parent, string placeholder)
         {
             var rt = Node("Input", parent);
-            var img = Img(rt, UiSprites.Rounded, UiTheme.Control, 32f);
+            var img = Img(rt, UiSprites.Rounded, new Color(0f, 0f, 0f, 0.42f), 30f);
             img.raycastTarget = true;
-            Size(rt, -1f, 132f);
+            Size(rt, -1f, 140f);
             var field = rt.gameObject.AddComponent<InputField>();
-            var t = Label(rt, "", UiTheme.Heading, UiTheme.Text);
-            Fill(t.rectTransform, 36f, 0f, 36f, 0f);
+            var t = Label(rt, "", UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
+            Fill(t.rectTransform, 40f, 0f, 40f, 0f);
             t.horizontalOverflow = HorizontalWrapMode.Overflow;
             var ph = Label(rt, placeholder, UiTheme.Heading, UiTheme.Faint);
-            Fill(ph.rectTransform, 36f, 0f, 36f, 0f);
+            Fill(ph.rectTransform, 40f, 0f, 40f, 0f);
             field.textComponent = t;
             field.placeholder = ph;
             field.targetGraphic = img;
