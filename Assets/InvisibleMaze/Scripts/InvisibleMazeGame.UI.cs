@@ -173,15 +173,15 @@ namespace InvisibleMaze
         void FillPlacer(UiState s)
         {
             s.placerMarkers.Clear();
+            s.placerArea = s.placerCells = null;
             if (mazeRoot == null || layout == null)
             {
                 s.placerInfo = "スタートマーカーを映すと、迷路の範囲が床に出ます。\n通信はしないので、鬼や逃げる役とは別のスマホで使えます。";
                 return;
             }
-            s.placerInfo =
-                $"迷路の範囲 {layout.Width:0}m × {layout.Width:0}m（{layout.cells}×{layout.cells}マス）\n" +
-                "朱色の丸＝鬼のスタート、緑の丸＝逃げる役のスタート、手前左のすき間＝入口\n" +
-                "壁は本番で毎回変わるので、ここには出ません";
+            s.placerInfo = null;
+            s.placerArea = $"{layout.Width:0}m × {layout.Width:0}m";
+            s.placerCells = $"{layout.cells}×{layout.cells}マス";
             foreach (var (label, target) in allTargets)
             {
                 if (target == null || target == startTarget || target.TargetStatus.Status != Status.TRACKED) continue;
@@ -190,9 +190,9 @@ namespace InvisibleMaze
                 if (layout.Contains(p))
                 {
                     var cell = layout.CellOf(p);
-                    s.placerMarkers.Add($"{label}：左から{cell.x + 1}列目・手前から{cell.y + 1}行目（高さ{lp.y:0.0}m）");
+                    s.placerMarkers.Add(new UiRow { label = label, value = $"左から{cell.x + 1}列目・手前から{cell.y + 1}行目（高さ{lp.y:0.0}m）" });
                 }
-                else s.placerMarkers.Add($"{label}：迷路の外（高さ{lp.y:0.0}m）");
+                else s.placerMarkers.Add(new UiRow { label = label, value = $"迷路の外（高さ{lp.y:0.0}m）" });
             }
         }
 

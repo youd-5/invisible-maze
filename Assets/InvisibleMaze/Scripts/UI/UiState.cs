@@ -53,8 +53,9 @@ namespace InvisibleMaze
         public readonly List<UiRow> markerRows = new List<UiRow>();
 
         // 配置係
-        public string placerInfo;
-        public readonly List<string> placerMarkers = new List<string>();
+        public string placerInfo;            // 迷路が出ていないときの案内
+        public string placerArea, placerCells; // 迷路の範囲（出ていなければ null）
+        public readonly List<UiRow> placerMarkers = new List<UiRow>(); // label＝マーカー名、value＝どこにあるか
 
         // 画面1：迷路の確認と接続 / 画面2：スタート地点へ移動
         public bool isHost;

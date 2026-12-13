@@ -196,7 +196,7 @@ namespace InvisibleMaze
             b.colors = cb;
             rt.gameObject.AddComponent<PressScale>();
             UiKit.Vertical(rt.gameObject, 36f, new RectOffset(24, 24, 0, 0), TextAnchor.MiddleCenter);
-            UiKit.Size(rt, -1f, 420f, 1f);
+            UiKit.Size(rt, 0f, 420f, 1f); // 幅は文字の長さに関係なく、2つで半分ずつ
             UiKit.Icon(rt, "dot", color, 64f);
             UiKit.Label(rt, label, UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleCenter, true);
             b.onClick.AddListener(() => Fire(act));
@@ -221,7 +221,7 @@ namespace InvisibleMaze
             Header(top, "戻る", UiAct.CloseSub, out _);
             ScreenTitle(top, "迷路の設定");
 
-            var card = UiKit.Card(top, 10f);
+            var card = UiKit.Card(top, 14f);
             sizeStepper = new Stepper(card, "迷路の大きさ", () => Fire(UiAct.SizeMinus), () => Fire(UiAct.SizePlus));
             UiKit.Divider(card);
             cellsStepper = new Stepper(card, "マス数", () => Fire(UiAct.CellsMinus), () => Fire(UiAct.CellsPlus));
@@ -229,16 +229,17 @@ namespace InvisibleMaze
             timeStepper = new Stepper(card, "制限時間", () => Fire(UiAct.TimeMinus), () => Fire(UiAct.TimePlus));
 
             var hint = UiKit.Node("Hint", top);
-            UiKit.Horizontal(hint.gameObject, 18f, new RectOffset(8, 0, 6, 6), TextAnchor.MiddleLeft);
+            UiKit.Horizontal(hint.gameObject, 18f, new RectOffset(8, 0, 16, 16), TextAnchor.MiddleLeft);
             hintIcon = UiKit.Icon(hint, "check", UiTheme.Text, 40f);
             hintText = UiKit.Label(hint, "", UiTheme.Body, UiTheme.Text);
             UiKit.Size(hintText, -1f, -1f, 1f);
 
-            UiKit.Label(top,
-                "おすすめは 5m・5×5（通路1m）。簡単すぎたら、広さはそのままでマス数を6に。広い場所なら 6m・6×6。\n" +
-                "迷路を大きくしたら、制限時間も少し延ばすとバランスが取りやすくなります。\n" +
-                "鬼のスマホの設定が、逃げる役にも使われます。",
-                UiTheme.Caption, UiTheme.SubText);
+            // 説明は話ごとに段落を分ける
+            var notes = UiKit.Node("Notes", top);
+            UiKit.Vertical(notes.gameObject, 22f, new RectOffset(8, 8, 0, 0));
+            UiKit.Label(notes, "おすすめは 5m・5×5（通路1m）。簡単すぎたら、広さはそのままでマス数を6に。広い場所なら 6m・6×6。", UiTheme.Caption, UiTheme.SubText);
+            UiKit.Label(notes, "迷路を大きくしたら、制限時間も少し延ばすとバランスが取りやすくなります。", UiTheme.Caption, UiTheme.SubText);
+            UiKit.Label(notes, "鬼のスマホの設定が、逃げる役にも使われます。", UiTheme.Caption, UiTheme.SubText);
         }
 
         // ---- マーカー確認 ----
@@ -265,9 +266,10 @@ namespace InvisibleMaze
         }
 
         // ---- 配置係 ----
-        Text placerInfo, placerEmpty;
+        Text placerInfo, placerEmpty, placerArea, placerCells;
+        GameObject placerMaze;
         Transform placerList;
-        readonly List<Text> placerLines = new List<Text>();
+        readonly List<MarkerLine> placerLines = new List<MarkerLine>();
 
         void BuildPlacer()
         {
@@ -277,10 +279,59 @@ namespace InvisibleMaze
             ScreenTitle(top, "マーカーを置く");
             var info = UiKit.Card(top);
             placerInfo = UiKit.Label(info, "", UiTheme.Body, UiTheme.Text);
-            var list = UiKit.Card(top, 12f);
+
+            // 迷路が出ているとき：範囲を大きく、色の意味は1行ずつ、補足は小さく
+            var maze = UiKit.Node("Maze", info);
+            UiKit.Vertical(maze.gameObject, 16f, null);
+            placerMaze = maze.gameObject;
+            UiKit.Label(maze, "迷路の範囲", UiTheme.Caption, UiTheme.SubText);
+            placerArea = UiKit.Label(maze, "", UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
+            placerCells = UiKit.Label(maze, "", UiTheme.Caption, UiTheme.SubText);
+            UiKit.Spacer(maze, 4f);
+            UiKit.Divider(maze);
+            UiKit.Spacer(maze, 4f);
+            Legend(maze, "dot", UiTheme.Oni, "鬼のスタート（朱色の丸）");
+            Legend(maze, "dot", UiTheme.Runner, "逃げる役のスタート（緑の丸）");
+            Legend(maze, "arrow", UiTheme.Text, "入口（手前左のすき間）");
+            UiKit.Spacer(maze, 4f);
+            UiKit.Label(maze, "壁は本番で毎回変わるので、ここには出ません", UiTheme.Caption, UiTheme.SubText);
+
+            var list = UiKit.Card(top, 24f);
             UiKit.Label(list, "カメラに映っているマーカー", UiTheme.Caption, UiTheme.SubText);
             placerList = list;
             placerEmpty = UiKit.Label(list, "置いたマーカーを映すと、迷路のどこにあるかを表示します", UiTheme.Body, UiTheme.SubText);
+        }
+
+        static void Legend(Transform parent, string icon, Color color, string text)
+        {
+            var row = UiKit.Node("Legend", parent);
+            UiKit.Horizontal(row.gameObject, 22f, null, TextAnchor.MiddleLeft);
+            UiKit.MinHeight(row, 64f);
+            UiKit.Icon(row, icon, color, 36f);
+            var t = UiKit.Label(row, text, UiTheme.Body, UiTheme.Text);
+            UiKit.Size(t, -1f, -1f, 1f);
+        }
+
+        /// <summary>映っているマーカー1つ：名前と、迷路のどこにあるか</summary>
+        class MarkerLine
+        {
+            public readonly GameObject go;
+            readonly Text name, where;
+
+            public MarkerLine(Transform parent)
+            {
+                var rt = UiKit.Node("Marker", parent);
+                UiKit.Vertical(rt.gameObject, 6f, null);
+                name = UiKit.Label(rt, "", UiTheme.Body, UiTheme.Text, TextAnchor.MiddleLeft, true);
+                where = UiKit.Label(rt, "", UiTheme.Caption, UiTheme.SubText);
+                go = rt.gameObject;
+            }
+
+            public void Set(UiRow r)
+            {
+                name.text = r.label;
+                where.text = r.value;
+            }
         }
 
         // ---- 画面1：迷路の確認と接続 ----
@@ -641,14 +692,18 @@ namespace InvisibleMaze
 
         void RenderPlacer(UiState s)
         {
+            placerInfo.gameObject.SetActive(!string.IsNullOrEmpty(s.placerInfo));
             placerInfo.text = s.placerInfo;
+            placerMaze.SetActive(s.placerArea != null);
+            placerArea.text = s.placerArea;
+            placerCells.text = s.placerCells;
             while (placerLines.Count < s.placerMarkers.Count)
-                placerLines.Add(UiKit.Label(placerList, "", UiTheme.Body, UiTheme.Text));
+                placerLines.Add(new MarkerLine(placerList));
             for (int i = 0; i < placerLines.Count; i++)
             {
                 bool on = i < s.placerMarkers.Count;
-                placerLines[i].gameObject.SetActive(on);
-                if (on) placerLines[i].text = s.placerMarkers[i];
+                placerLines[i].go.SetActive(on);
+                if (on) placerLines[i].Set(s.placerMarkers[i]);
             }
             placerEmpty.gameObject.SetActive(s.placerMarkers.Count == 0);
         }
@@ -852,10 +907,10 @@ namespace InvisibleMaze
             public Stepper(Transform parent, string label, Action minus, Action plus)
             {
                 var rt = UiKit.Node("Stepper", parent);
-                UiKit.Horizontal(rt.gameObject, 22f, new RectOffset(0, 0, 10, 10), TextAnchor.MiddleLeft);
-                UiKit.MinHeight(rt, 150f);
+                UiKit.Horizontal(rt.gameObject, 22f, new RectOffset(0, 0, 22, 22), TextAnchor.MiddleLeft);
+                UiKit.MinHeight(rt, 190f);
                 var left = UiKit.Node("Left", rt);
-                UiKit.Vertical(left.gameObject, 2f, null, TextAnchor.MiddleLeft);
+                UiKit.Vertical(left.gameObject, 10f, null, TextAnchor.MiddleLeft);
                 UiKit.Size(left, -1f, -1f, 1f);
                 UiKit.Label(left, label, UiTheme.Caption, UiTheme.SubText);
                 value = UiKit.Label(left, "", UiTheme.Heading, UiTheme.Text, TextAnchor.MiddleLeft, true);
