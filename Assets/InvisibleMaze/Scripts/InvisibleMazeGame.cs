@@ -20,7 +20,7 @@ namespace InvisibleMaze
     /// ・スマホが壁の中に入る → ブザー＋振動
     /// ・鬼が逃げる役の背中のマーカーを読む → 鬼の勝ち。時間切れ → 逃げる役の勝ち
     /// </summary>
-    public class InvisibleMazeGame : MonoBehaviour
+    public partial class InvisibleMazeGame : MonoBehaviour
     {
         enum Role { None, Oni, Runner, Demo, Placer }
         // Lobby＝画面1（迷路の確認と接続） → Positioning＝画面2（スタート地点へ移動。迷路は隠す） → Countdown → Playing
@@ -75,6 +75,7 @@ namespace InvisibleMaze
 
         [Header("デバッグ")]
         [Tooltip("相手がいなくても鬼がスタートできる（エディタでの確認用）")] public bool allowSoloStart = false;
+        [Tooltip("古い画面表示（OnGUI）に戻す。新しい画面は InvisibleMazeGame.UI.cs と Scripts/UI にある")] public bool legacyGui = false;
 
         // --- 役割と通信 ---
         Role role = Role.None;
@@ -186,11 +187,11 @@ namespace InvisibleMaze
             wallMat = Make(wallColor);
             floorMat = Make(new Color(0.25f, 0.28f, 0.3f));
             meMat = Make(new Color(1f, 0.85f, 0.1f));
-            oniMat = Make(new Color(1f, 0.2f, 0.2f));
+            oniMat = Make(UiTheme.Oni); // 朱：画面の文字・床の丸・アバターで同じ色
             runnerMat = Make(new Color(0.2f, 0.9f, 0.5f));
-            hammerPreviewMat = Make(new Color(1f, 0.3f, 0.1f));
+            hammerPreviewMat = Make(new Color(0.95f, 0.95f, 0.95f)); // 照準の目印は白（朱・緑は役の色なので使わない）
             trapMat = Make(new Color(0.45f, 0.1f, 0.1f));
-            wallPreviewMat = Make(new Color(0.2f, 1f, 0.4f));
+            wallPreviewMat = Make(new Color(0.95f, 0.95f, 0.95f));
 
             cam.cullingMask &= ~(1 << overviewOnlyLayer); // ARカメラには俯瞰専用のものを映さない
             CreateOverviewCamera();
@@ -1213,7 +1214,7 @@ namespace InvisibleMaze
             if (buzzer != null && buzzer.isPlaying) buzzer.Stop();
         }
 
-        /// <summary>照準を出している間、狙っている場所に色付きのバーを出す（赤：壊す壁 / 緑：壁を作る場所）</summary>
+        /// <summary>照準を出している間、狙っている場所に白いバーを出す（壊す壁 / 壁を作る場所）</summary>
         void UpdatePreview()
         {
             // プレイ中でなくなった・アイテムがなくなったら照準をやめる
@@ -1319,6 +1320,7 @@ namespace InvisibleMaze
 
         void OnGUI()
         {
+            if (!legacyGui) return; // ふだんは新しい画面（MazeUI）を使う
             float u = Screen.height / 100f; // 画面の高さの1%
             if (big == null)
             {
@@ -1516,14 +1518,14 @@ namespace InvisibleMaze
             {
                 bool outer = i == 0 || i == layout.cells;
                 // 縦の線（奥へ伸びる）
-                AddBlock(grid, "GridZ", PrimitiveType.Cube, mazeLayer, outer ? wallMat : meMat,
+                AddBlock(grid, "GridZ", PrimitiveType.Cube, mazeLayer, outer ? wallMat : wallPreviewMat,
                     new Vector3(ox + i * c, 0.005f, oz + W * 0.5f), new Vector3(outer ? edge : line, 0.01f, W));
                 // 横の線（左右へ伸びる）。手前の外周は入口（手前左のマス）をあけておく
                 if (i == 0)
                     AddBlock(grid, "GridX", PrimitiveType.Cube, mazeLayer, wallMat,
                         new Vector3(ox + c + (W - c) * 0.5f, 0.005f, oz), new Vector3(W - c, 0.01f, edge));
                 else
-                    AddBlock(grid, "GridX", PrimitiveType.Cube, mazeLayer, outer ? wallMat : meMat,
+                    AddBlock(grid, "GridX", PrimitiveType.Cube, mazeLayer, outer ? wallMat : wallPreviewMat,
                         new Vector3(ox + W * 0.5f, 0.005f, oz + i * c), new Vector3(W, 0.01f, outer ? edge : line));
             }
         }
