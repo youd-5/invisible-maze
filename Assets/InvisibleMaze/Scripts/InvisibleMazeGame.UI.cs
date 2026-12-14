@@ -54,6 +54,8 @@ namespace InvisibleMaze
                 case UiAct.CellsPlus: cells = Mathf.Min(MaxCells, cells + 1); SaveMazeSettings(); break;
                 case UiAct.TimeMinus: timeLimit = Mathf.Max(MinTimeLimit, timeLimit - 15f); SaveMazeSettings(); break;
                 case UiAct.TimePlus: timeLimit = Mathf.Min(MaxTimeLimit, timeLimit + 15f); SaveMazeSettings(); break;
+                case UiAct.PlayersMinus: ChangePlayerCount(-1); break;
+                case UiAct.PlayersPlus: ChangePlayerCount(+1); break;
                 case UiAct.MarkerMinus: ChangeMarkerWidth(-0.01f); break;
                 case UiAct.MarkerPlus: ChangeMarkerWidth(+0.01f); break;
 
@@ -68,7 +70,8 @@ namespace InvisibleMaze
                     ipInput = net.PeerAddress;
                     ui.IpText = ipInput;
                     net.ClearPeer();
-                    remoteAnchored = false;
+                    ClearOthers();
+                    myId = -1;
                     break;
                 case UiAct.ToggleDiagnostics: showDiagnostics = !showDiagnostics; break;
 
@@ -92,7 +95,8 @@ namespace InvisibleMaze
 
         void FillUiState(UiState s)
         {
-            s.role = role == Role.Oni ? UiRole.Oni : role == Role.Runner ? UiRole.Runner
+            s.role = role == Role.Oni ? UiRole.Oni
+                   : role == Role.Runner ? (myId < 0 ? UiRole.Guest : amOni ? UiRole.Oni : UiRole.Runner)
                    : role == Role.Demo ? UiRole.Demo : role == Role.Placer ? UiRole.Placer : UiRole.None;
             s.isHost = IsHost;
 
@@ -116,7 +120,7 @@ namespace InvisibleMaze
             if (role == Role.None)
             {
                 s.screen = UiScreen.Title;
-                s.settingsSummary = $"迷路 {mazeSize:0}m・{cells}×{cells}マス・{timeLimit:0}秒";
+                s.settingsSummary = $"{playerCount}人・迷路 {mazeSize:0}m・{cells}×{cells}マス・{timeLimit:0}秒";
                 return;
             }
             if (IsPlacer) { s.screen = UiScreen.Placer; FillPlacer(s); return; }
@@ -136,6 +140,8 @@ namespace InvisibleMaze
 
         void FillSettings(UiState s)
         {
+            s.playersValue = $"{playerCount}人";
+            s.playersSub = TeamsText(playerCount);
             s.sizeValue = $"{mazeSize:0}m 四方";
             s.sizeSub = $"必要な広さ {mazeSize + 0.5f:0.0}m四方・スタートはマーカーから{BaseStartDistance:0}m以上";
             s.cellsValue = $"{cells} × {cells}";
@@ -206,14 +212,36 @@ namespace InvisibleMaze
 
             s.rows.Clear();
             if (net != null && net.Error != null)
-                s.rows.Add(new UiRow("相手との接続", net.Error, RowKind.Error));
-            else
-                s.rows.Add(new UiRow("相手との接続", connected ? "つながりました" : "待っています", connected ? RowKind.Ok : RowKind.Wait));
-            s.rows.Add(new UiRow("自分の迷路",
-                mazeRoot != null ? "表示中" : anchored ? "鬼とつながると出ます" : "スタートマーカーを映してください",
+                s.rows.Add(new UiRow("通信", net.Error, RowKind.Error));
+            else if (roomFull)
+                s.rows.Add(new UiRow("通信", "満員で参加できません", RowKind.Error));
+
+            // 自分
+            s.rows.Add(new UiRow($"{PlayerLabel(myId)}（あなた）",
+                mazeRoot != null ? "迷路を表示中" : anchored ? "鬼とつながると迷路が出ます" : "スタートマーカーを映してください",
                 mazeRoot != null ? RowKind.Ok : RowKind.Wait));
-            bool remoteReady = remoteAnchored && connected;
-            s.rows.Add(new UiRow("相手の迷路", remoteReady ? "表示中" : "待っています", remoteReady ? RowKind.Ok : RowKind.Wait));
+
+            if (IsHost)
+            {
+                // 部屋を作った鬼：参加する人の席を、人数分だけ並べる
+                foreach (int id in AllIds)
+                {
+                    if (id == 0) continue;
+                    var p = Other(id);
+                    if (p == null) s.rows.Add(new UiRow(PlayerLabel(id), "参加を待っています", RowKind.Wait));
+                    else if (!p.connected) s.rows.Add(new UiRow(PlayerLabel(id), "通信が切れています", RowKind.Error));
+                    else s.rows.Add(new UiRow(PlayerLabel(id), p.anchored ? "迷路を表示中" : "つながりました（迷路を置いています）", p.anchored ? RowKind.Ok : RowKind.Wait));
+                }
+            }
+            else
+            {
+                s.rows.Add(new UiRow("部屋との接続", connected ? "つながりました" : "待っています", connected ? RowKind.Ok : RowKind.Wait));
+                if (myId >= 0)
+                {
+                    int ready = (anchored && mazeRoot != null ? 1 : 0) + others.Count(o => o.anchored && o.connected);
+                    s.rows.Add(new UiRow($"全員（{playerCount}人）", $"{ready}人が迷路を表示中", ready >= playerCount ? RowKind.Ok : RowKind.Wait));
+                }
+            }
 
             s.showObstacleNote = mazeRoot != null;
             s.canProceed = CanGoPositioning;
@@ -223,20 +251,22 @@ namespace InvisibleMaze
 
         void FillPositioning(UiState s)
         {
-            bool meOni = IsHost;
             bool connected = net != null && net.Connected;
-            bool meAt = mazeRoot != null && AtStartSpot(PlayerLocalXZ(), meOni);
-            bool remoteAt = remoteAnchored && connected && AtStartSpot(remotePos, !meOni);
-            s.moveInstruction = $"迷路は隠れています。床の{SpotColorWord(meOni)}丸（{StartCornerName(meOni)}）へ移動してください";
+            bool meAt = mazeRoot != null && AtStartSpot(PlayerLocalXZ(), myId);
+            s.moveInstruction = $"迷路は隠れています。床の{SpotColorWord(amOni)}丸（{StartPlaceName(myId)}）へ移動してください";
 
             s.rows.Clear();
-            s.rows.Add(new UiRow("自分の位置", mazeRoot != null ? MySpotText(meOni) : "迷路がありません", meAt ? RowKind.Ok : RowKind.Wait));
-            s.rows.Add(new UiRow("相手の位置",
-                connected ? (remoteAt ? "着きました" : "移動中") : "通信が切れています",
-                remoteAt ? RowKind.Ok : connected ? RowKind.Wait : RowKind.Error));
+            s.rows.Add(new UiRow($"{PlayerLabel(myId)}（あなた）", mazeRoot != null ? MySpotText() : "迷路がありません", meAt ? RowKind.Ok : RowKind.Wait));
+            foreach (var p in others.OrderBy(o => o.id))
+            {
+                bool at = p.connected && AtStartSpot(p.pos, p.id);
+                s.rows.Add(new UiRow(PlayerLabel(p.id),
+                    !p.connected ? "通信が切れています" : at ? "着きました" : "移動中",
+                    at ? RowKind.Ok : p.connected ? RowKind.Wait : RowKind.Error));
+            }
 
             s.showGuide = mazeRoot != null && !meAt;
-            if (s.showGuide) GuideTo(layout.CellCenter(StartCellFor(meOni)), out s.guideAngle, out s.guideDist);
+            if (s.showGuide) GuideTo(layout.CellCenter(StartCellFor(myId)), out s.guideAngle, out s.guideDist);
             s.canProceed = CanHostStart;
             s.waiting = !IsHost && connected ? "鬼がスタートするのを待っています" : null;
         }
@@ -252,7 +282,9 @@ namespace InvisibleMaze
             s.abortConfirm = Time.time < abortConfirmUntil;
 
             for (int i = 0; i < 4; i++) s.itemCounts[i] = ItemCount((Aim)(i + 1));
-            s.itemsUsable = mazeRoot != null && !passThrough;
+            s.itemsUsable = mazeRoot != null && !passThrough && !meCaught;
+            int alive = others.Count(o => !o.oni && !o.caught) + (!amOni && !meCaught ? 1 : 0);
+            s.centerNote = meCaught ? "つかまりました\n観戦中です（終わるまでお待ちください）" : null;
             s.aiming = (int)aiming;
             if (aiming != Aim.None)
             {
@@ -271,14 +303,22 @@ namespace InvisibleMaze
                 sb.Append(Time.time >= ready ? $"{label} 使える" : $"{label} あと{Mathf.CeilToInt(ready - Time.time)}秒");
             }
             s.overviewStatus = sb.Length > 0 ? "俯瞰マーカー  " + sb : null;
-            s.counters = $"壁に入った {wallHitCount}回・すり抜け {passThroughCount}回";
+            s.counters = $"壁に入った {wallHitCount}回・すり抜け {passThroughCount}回" + (!IsDemo && RunnerCount > 1 ? $"・逃げる役 残り{alive}人" : "");
         }
 
         void FillResult(UiState s)
         {
             s.oniWon = phase == Phase.OniWin;
-            s.iWon = s.oniWon == IsHost;
+            s.iWon = s.oniWon == amOni;
             s.resultRows.Clear();
+            int n = 0;
+            foreach (var (id, tm) in caughtOrder)
+                s.resultRows.Add(new UiRow($"{++n}番目につかまった", $"{PlayerLabel(id)}（{tm:0.0}秒）", RowKind.Plain));
+            if (!s.oniWon && RunnerCount > 1)
+            {
+                var survivors = AllIds.Where(id => !IsOniId(id) && !caughtOrder.Any(c => c.id == id)).Select(PlayerLabel);
+                s.resultRows.Add(new UiRow("逃げ切った", string.Join("・", survivors), RowKind.Plain));
+            }
             s.resultRows.Add(new UiRow("壁に入った回数", $"{wallHitCount}回", RowKind.Plain));
             s.resultRows.Add(new UiRow("すり抜けた回数", $"{passThroughCount}回", RowKind.Plain));
         }
@@ -287,11 +327,11 @@ namespace InvisibleMaze
 
         static string SpotColorWord(bool oni) => oni ? "朱色の" : "緑の";
 
-        string MySpotText(bool oni)
+        string MySpotText()
         {
             var p = PlayerLocalXZ();
-            if (AtStartSpot(p, oni)) return "着きました";
-            if (InStartCell(p, oni)) return $"マーカーから{RequiredStartDistance(oni):0.0}m以上離れる";
+            if (AtStartSpot(p, myId)) return "着きました";
+            if (InStartCell(p, myId)) return $"マーカーから{RequiredStartDistance(myId):0.0}m以上離れる";
             return "移動中";
         }
 

@@ -169,8 +169,8 @@ namespace InvisibleMaze
             // 2つの役は同じ大きさで横に並べる（上下で差がつかないように）
             var roles = UiKit.Node("Roles", bottom);
             UiKit.Horizontal(roles.gameObject, 24f, null, TextAnchor.MiddleCenter).childForceExpandWidth = true;
-            RoleCard(roles, "鬼", UiTheme.Oni, UiAct.RoleOni);
-            RoleCard(roles, "逃げる役", UiTheme.Runner, UiAct.RoleRunner);
+            RoleCard(roles, "鬼\n部屋を作る", UiTheme.Oni, UiAct.RoleOni);
+            RoleCard(roles, "参加する", UiTheme.SubText, UiAct.RoleRunner); // 役は人数に合わせて自動で決まる
             UiKit.Spacer(bottom, 8f);
 
             var links = UiKit.Node("Links", bottom);
@@ -210,7 +210,7 @@ namespace InvisibleMaze
         }
 
         // ---- 迷路の設定 ----
-        Stepper sizeStepper, cellsStepper, timeStepper;
+        Stepper sizeStepper, cellsStepper, timeStepper, playersStepper;
         Image hintIcon;
         Text hintText;
 
@@ -222,6 +222,8 @@ namespace InvisibleMaze
             ScreenTitle(top, "迷路の設定");
 
             var card = UiKit.Card(top, 14f);
+            playersStepper = new Stepper(card, "人数", () => Fire(UiAct.PlayersMinus), () => Fire(UiAct.PlayersPlus));
+            UiKit.Divider(card);
             sizeStepper = new Stepper(card, "迷路の大きさ", () => Fire(UiAct.SizeMinus), () => Fire(UiAct.SizePlus));
             UiKit.Divider(card);
             cellsStepper = new Stepper(card, "マス数", () => Fire(UiAct.CellsMinus), () => Fire(UiAct.CellsPlus));
@@ -239,7 +241,7 @@ namespace InvisibleMaze
             UiKit.Vertical(notes.gameObject, 22f, new RectOffset(8, 8, 0, 0));
             UiKit.Label(notes, "おすすめは 5m・5×5（通路1m）。簡単すぎたら、広さはそのままでマス数を6に。広い場所なら 6m・6×6。", UiTheme.Caption, UiTheme.SubText);
             UiKit.Label(notes, "迷路を大きくしたら、制限時間も少し延ばすとバランスが取りやすくなります。", UiTheme.Caption, UiTheme.SubText);
-            UiKit.Label(notes, "鬼のスマホの設定が、逃げる役にも使われます。", UiTheme.Caption, UiTheme.SubText);
+            UiKit.Label(notes, "部屋を作った鬼のスマホの設定が、参加者全員に使われます。", UiTheme.Caption, UiTheme.SubText);
         }
 
         // ---- マーカー確認 ----
@@ -555,7 +557,7 @@ namespace InvisibleMaze
             resultMine = UiKit.Label(card, "", UiTheme.Body, UiTheme.SubText, TextAnchor.MiddleCenter);
             UiKit.Spacer(card, 12f);
             UiKit.Divider(card);
-            for (int i = 0; i < 2; i++) resultRows.Add(new RowView(card));
+            for (int i = 0; i < 8; i++) resultRows.Add(new RowView(card));
 
             var bottom = BottomColumn(s, 12f);
             resultWaiting = UiKit.Shadowed(UiKit.Label(bottom, "鬼が「もう一度」を押すのを待っています", UiTheme.Body, UiTheme.SubText, TextAnchor.MiddleCenter));
@@ -674,6 +676,7 @@ namespace InvisibleMaze
 
         void RenderSettings(UiState s)
         {
+            playersStepper.Set(s.playersValue, s.playersSub);
             sizeStepper.Set(s.sizeValue, s.sizeSub);
             cellsStepper.Set(s.cellsValue, s.cellsSub);
             timeStepper.Set(s.timeValue, null);
@@ -757,7 +760,9 @@ namespace InvisibleMaze
             lostRow.SetActive(s.lostConnection);
             overviewPill.SetActive(!string.IsNullOrEmpty(s.overviewActive));
             overviewText.text = s.overviewActive;
-            demoCard.SetActive(s.demoNeedsMarker);
+            bool note = !string.IsNullOrEmpty(s.centerNote);
+            demoCard.SetActive(s.demoNeedsMarker || note);
+            demoText.text = note ? s.centerNote : "スタートマーカーを映すと\n迷路が出ます";
 
             bool aiming = s.aiming != 0;
             catcher.SetActive(aiming);
@@ -843,7 +848,7 @@ namespace InvisibleMaze
             public void Set(UiRole r)
             {
                 go.SetActive(r != UiRole.None);
-                text.text = r == UiRole.Oni ? "鬼" : r == UiRole.Runner ? "逃げる役" : r == UiRole.Demo ? "デモ" : "配置係";
+                text.text = r == UiRole.Oni ? "鬼" : r == UiRole.Runner ? "逃げる役" : r == UiRole.Demo ? "デモ" : r == UiRole.Guest ? "参加者" : "配置係";
                 dot.color = r == UiRole.Oni ? UiTheme.Oni : r == UiRole.Runner ? UiTheme.Runner : UiTheme.SubText;
             }
         }

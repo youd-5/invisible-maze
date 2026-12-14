@@ -104,7 +104,8 @@ namespace InvisibleMaze
             SendTo(peer, msg);
         }
 
-        void SendTo(IPEndPoint to, string msg)
+        /// <summary>指定した相手に送る（部屋を作った鬼が、参加者それぞれに送るときに使う）</summary>
+        public void SendTo(IPEndPoint to, string msg)
         {
             if (udp == null) return;
             var bytes = Encoding.UTF8.GetBytes(msg);
@@ -126,13 +127,16 @@ namespace InvisibleMaze
             if (!IPAddress.TryParse(localIp, out var addr)) return;
             var b = addr.GetAddressBytes();
             b[3] = 1; // 多くのWi-Fiやテザリングでは .1 がルーター（つながらなくても許可画面は出る）
-            SendTo(new IPEndPoint(new IPAddress(b), Port), "IM2|hello");
+            SendTo(new IPEndPoint(new IPAddress(b), Port), "IM3|hello");
         }
 
         /// <summary>届いているパケットを全部取り出す（毎フレーム呼ぶ）</summary>
-        public List<string> Receive()
+        public List<string> Receive() => ReceiveWithSender().ConvertAll(x => x.text);
+
+        /// <summary>届いているパケットを、送り主と一緒に全部取り出す（部屋を作った鬼が、誰からのデータか見分けるために使う）</summary>
+        public List<(IPEndPoint from, string text)> ReceiveWithSender()
         {
-            var list = new List<string>();
+            var list = new List<(IPEndPoint, string)>();
             if (udp == null) return list;
             try
             {
@@ -141,11 +145,12 @@ namespace InvisibleMaze
                     IPEndPoint from = null;
                     var bytes = udp.Receive(ref from);
                     var text = Encoding.UTF8.GetString(bytes);
-                    if (!text.StartsWith("IM2|") || text == "IM2|hello") continue;
+                    if (!text.StartsWith("IM3|")) continue; // 「IM3|hello」もここで受け取り、ゲーム側で無視する
+                    if (text == "IM3|hello") continue;
                     if (learnPeer) peer = from;
                     LastReceiveTime = Time.realtimeSinceStartup;
                     ReceivedCount++;
-                    list.Add(text);
+                    list.Add((from, text));
                 }
             }
             catch (Exception) { }

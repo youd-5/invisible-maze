@@ -6,14 +6,14 @@ namespace InvisibleMaze
     public enum UiScreen { Title, Settings, MarkerCheck, Placer, Lobby, Positioning, Countdown, Playing, Result }
 
     /// <summary>画面に出す役（色と名前を決める）</summary>
-    public enum UiRole { None, Oni, Runner, Demo, Placer }
+    public enum UiRole { None, Oni, Runner, Demo, Placer, Guest }
 
     /// <summary>画面の操作。ゲーム本体（InvisibleMazeGame.UI.cs）が受け取って処理する</summary>
     public enum UiAct
     {
         RoleOni, RoleRunner, RoleDemo, RolePlacer,
         OpenSettings, OpenMarkerCheck, CloseSub,
-        SizeMinus, SizePlus, CellsMinus, CellsPlus, TimeMinus, TimePlus,
+        SizeMinus, SizePlus, CellsMinus, CellsPlus, TimeMinus, TimePlus, PlayersMinus, PlayersPlus,
         MarkerMinus, MarkerPlus,
         Connect, ReenterIp, ToggleDiagnostics,
         Next, StartGame, PositioningBack,
@@ -45,7 +45,7 @@ namespace InvisibleMaze
         public string settingsSummary;
 
         // 迷路の設定
-        public string sizeValue, sizeSub, cellsValue, cellsSub, timeValue, hint;
+        public string sizeValue, sizeSub, cellsValue, cellsSub, timeValue, hint, playersValue, playersSub;
         public bool hintWarn;
 
         // マーカー確認
@@ -73,6 +73,7 @@ namespace InvisibleMaze
         // プレイ中
         public bool demo, demoNeedsMarker, timeLow, lostConnection, itemsUsable, aimValid, abortConfirm;
         public string time, overviewActive, aimGuide, overviewStatus, counters;
+        public string centerNote; // 画面の真ん中の案内（捕まって観戦中など）
         public readonly int[] itemCounts = new int[4]; // ハンマー・壁・煙幕・トラップ
         public int aiming; // 0＝なし、1＝ハンマー、2＝壁、3＝煙幕、4＝トラップ
 

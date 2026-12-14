@@ -93,10 +93,11 @@ namespace InvisibleMaze
         float phaseEnd;   // 鬼側：今のフェーズが終わる時刻
         float timeLeft;   // 今のフェーズの残り秒数（逃げる役は鬼から受け取る）
 
-        // --- 相手 ---
-        bool remoteAnchored;
-        Vector2 remotePos, remotePosSmooth;
-        float remoteYaw;
+        // --- 相手（多人数の管理は InvisibleMazeGame.Net.cs）。以下は古い画面（legacyGui、2人用）だけが使う ---
+        bool remoteAnchored => others.Count > 0 && others.All(o => o.anchored && o.connected);
+        Vector2 remotePos => others.Count > 0 ? others[0].pos : Vector2.zero;
+        Vector2 remotePosSmooth => others.Count > 0 ? others[0].smooth : Vector2.zero;
+        float remoteYaw => others.Count > 0 ? others[0].yaw : 0f;
 
         // --- 迷路 ---
         bool anchored;
@@ -132,8 +133,8 @@ namespace InvisibleMaze
         int editCounter;
 
         // --- 俯瞰図・目印 ---
-        Transform myIcon, remoteIcon, previewBar;
-        Renderer startSpotOni, startSpotRunner;
+        Transform myIcon, previewBar;
+        readonly List<Renderer> startSpots = new List<Renderer>(); // 人数分のスタート地点の丸
         Renderer previewRenderer;
         Material wallMat, floorMat, meMat, oniMat, runnerMat, hammerPreviewMat, wallPreviewMat;
         Camera cam, overviewCam;
@@ -334,6 +335,12 @@ namespace InvisibleMaze
         {
             LoadMazeSettings(); // 前に逃げる役で鬼の設定に合わせていても、自分の設定に戻す
             role = r;
+            LoadPlayerCount();
+            ClearOthers();
+            // 部屋を作った鬼（とデモ・配置係）は 0番。参加者はホストから番号をもらう
+            myId = r == Role.Runner ? -1 : 0;
+            amOni = r == Role.Oni || r == Role.Demo;
+            roomFull = false;
             net = new MazeNet(r == Role.Oni);
             RefreshLocalIp();
             if (IsHost)
@@ -365,7 +372,10 @@ namespace InvisibleMaze
             mazeSeed = 0;
             round = 0;
             timeLeft = 0f;
-            remoteAnchored = false;
+            ClearOthers();
+            myId = -1;
+            amOni = false;
+            roomFull = false;
             ResetRoundLocal();
             if (mazeRoot != null) Destroy(mazeRoot.gameObject);
             mazeRoot = null;
@@ -391,6 +401,8 @@ namespace InvisibleMaze
             round++;
             mazeSeed = seed != 0 ? seed : Random.Range(1, int.MaxValue);
             phase = Phase.Lobby;
+            foreach (var o in others) o.caught = false;
+            caughtOrder.Clear();
             ResetRoundLocal();
         }
 
@@ -408,6 +420,8 @@ namespace InvisibleMaze
             passThrough = false;
             passThroughCount = 0;
             aiming = Aim.None;
+            meCaught = false;
+            myCatchReq = -1;
             StopBuzzer();
         }
 
@@ -448,12 +462,14 @@ namespace InvisibleMaze
         /// </summary>
         void TryCatchRunner(bool ignoreWalls = false)
         {
-            if (!IsHost || phase != Phase.Playing) return;
+            if (!amOni || phase != Phase.Playing) return;
             if (passThrough) return; // すり抜けて元のマスに戻るまでは捕まえられない
-            if (!ignoreWalls && mazeRoot != null && layout != null && runnerTarget != null)
+            Vector2 markerXZ = default;
+            if (mazeRoot != null && runnerTarget != null)
             {
                 var marker = mazeRoot.InverseTransformPoint(runnerTarget.transform.position);
-                if (layout.SegmentHitsWall(PlayerLocalXZ(), new Vector2(marker.x, marker.z)))
+                markerXZ = new Vector2(marker.x, marker.z);
+                if (!ignoreWalls && layout != null && layout.SegmentHitsWall(PlayerLocalXZ(), markerXZ))
                 {
                     if (Time.time >= nextBlockedToastTime)
                     {
@@ -468,13 +484,24 @@ namespace InvisibleMaze
                 // デモでは勝敗にせず、読み取れたことだけ知らせる
                 if (Time.time >= nextBlockedToastTime)
                 {
-                    ShowToast("RUNNERマーカー：読み取りOK（鬼ならここで勝ち）", 1.5f);
+                    ShowToast("RUNNERマーカー：読み取りOK（鬼ならここで捕まえる）", 1.5f);
                     nextBlockedToastTime = Time.time + 2f;
                 }
                 return;
             }
-            phase = Phase.OniWin; // 次の送信で逃げる役にも伝わる
-            EndRoundLocal();
+            // 誰を捕まえたか：マーカーにいちばん近い逃げる役（残り1人ならその人）
+            int id = FindCaughtRunner(markerXZ);
+            if (id < 0)
+            {
+                if (Time.time >= nextBlockedToastTime)
+                {
+                    ShowToast("誰のマーカーか分かりません。もう少し近づいてください", 1.5f);
+                    nextBlockedToastTime = Time.time + 2f;
+                }
+                return;
+            }
+            if (IsHost) MarkCaught(id);           // 部屋を作った鬼：その場で決める
+            else if (myCatchReq < 0) { myCatchReq = id; ShowToast($"{PlayerLabel(id)}をつかまえた！"); } // 2人目の鬼：ホストに知らせる
         }
 
         bool UseCooldown(string key, float cooldown, string name)
@@ -491,14 +518,14 @@ namespace InvisibleMaze
 
         void OnOverviewMarker(string label)
         {
-            if (phase != Phase.Playing) return;
+            if (phase != Phase.Playing || meCaught) return; // 捕まった人は観戦だけ
             if (!UseCooldown("overview_" + label, overviewCooldown, $"俯瞰マーカー {label}")) return;
             overviewUntil = Time.time + overviewDuration;
         }
 
         void OnItemMarker(string kind)
         {
-            if (phase != Phase.Playing) return;
+            if (phase != Phase.Playing || meCaught) return; // 捕まった人は観戦だけ
             var item = kind == "hammer" ? Aim.Hammer : kind == "wall" ? Aim.Wall : kind == "smoke" ? Aim.Smoke : Aim.Trap;
             if (ItemCount(item) >= maxItems) { ShowToast("これ以上持てません"); return; }
             // デモでは試しやすいよう、同じアイテムマーカーからすぐ何度でも取れる（待ち時間なし）
@@ -586,7 +613,7 @@ namespace InvisibleMaze
         /// <summary>1回目のタップ：照準を出す（煙幕はすぐ使う）</summary>
         void StartAiming(Aim kind)
         {
-            if (phase != Phase.Playing || mazeRoot == null || passThrough) return;
+            if (phase != Phase.Playing || mazeRoot == null || passThrough || meCaught) return;
             if (ItemCount(kind) <= 0) return;
             if (kind == Aim.Smoke) { UseSmoke(); return; }
             aiming = kind;
@@ -640,7 +667,7 @@ namespace InvisibleMaze
 
         void PlaceTrap(Vector2 p)
         {
-            var trap = new Trap { id = (IsHost ? "O" : "R") + "T" + (++trapCounter), pos = p, placedTime = Time.time };
+            var trap = new Trap { id = TrapPrefix + (++trapCounter), pos = p, placedTime = Time.time };
             myTraps.Add(trap);
             // 置いた本人にだけ見える小さな印
             var go = AddBlock(mazeRoot, "MyTrap", PrimitiveType.Cylinder, mazeLayer, trapMat,
@@ -697,7 +724,7 @@ namespace InvisibleMaze
 
         void AddEdit(MazeLayout.Edge e, bool present)
         {
-            string id = (IsHost ? "O" : "R") + (++editCounter);
+            string id = EditPrefix + (++editCounter);
             edits.Add(new WallEdit { id = id, edge = e, present = present, t = PlayElapsed });
         }
 
@@ -715,7 +742,7 @@ namespace InvisibleMaze
 
             if (role == Role.None) return;
 
-            ReceivePackets();
+            UpdateNetwork();
             if (IsHost) UpdateHostPhase();
 
             // スタートマーカーが近くでしっかり見えている間は、迷路の位置を補正し続ける
@@ -728,41 +755,33 @@ namespace InvisibleMaze
             EnsureMaze();
             if (mazeRoot != null) PlaceMaze();
 
-            if (phase == Phase.Playing && mazeRoot != null) UpdateWallCheck();
+            // 捕まった逃げる役は観戦するだけ（壁の判定もしない）
+            if (phase == Phase.Playing && mazeRoot != null && !meCaught) UpdateWallCheck();
             else if (insideWall) StopBuzzer();
 
             // 鬼：RUNNERマーカーを捉えている間、壁越しでなければ捕まえる
-            if (IsHost && phase == Phase.Playing && runnerTarget != null &&
+            if (amOni && phase == Phase.Playing && runnerTarget != null &&
                 runnerTarget.TargetStatus.Status == Status.TRACKED)
                 TryCatchRunner();
 
-            remotePosSmooth = Vector2.Lerp(remotePosSmooth, remotePos, 1f - Mathf.Exp(-Time.deltaTime * 10f));
-
             // スタート地点の丸は、画面2（移動中）とカウントダウン中だけ見せる（デモでは出さない）
             bool showSpots = IsPlacer || (!IsDemo && (phase == Phase.Positioning || phase == Phase.Countdown));
-            if (startSpotOni != null) startSpotOni.enabled = showSpots;
-            if (startSpotRunner != null) startSpotRunner.enabled = showSpots;
+            foreach (var sp in startSpots) if (sp != null) sp.enabled = showSpots;
             // 画面2（スタート地点へ移動）の間は迷路の壁を隠す。「スタート」を押すと出てくる
             // 配置係には壁を見せない（壁は本番で毎回ランダムに変わるので、範囲とマスの線だけ見せる）
             if (wallsRoot != null) wallsRoot.gameObject.SetActive(phase != Phase.Positioning && !IsPlacer);
 
-            UpdateRemoteAvatar();
 
             // すり抜けの判定（プレイ開始の瞬間に、今いるマスを覚える）
             if (phase == Phase.Playing && prevPhase != Phase.Playing) InitCellTracking();
             prevPhase = phase;
-            if (phase == Phase.Playing && mazeRoot != null) UpdatePassThrough();
+            if (phase == Phase.Playing && mazeRoot != null && !meCaught) UpdatePassThrough();
             else passThrough = false;
             UpdateTraps();
 
             UpdatePreview();
             UpdateOverview();
 
-            if (Time.time >= nextSendTime)
-            {
-                nextSendTime = Time.time + 0.1f;
-                SendState();
-            }
 
             // つながるまでは2秒ごとにネットワークへ小さなデータを送る。
             // iPhoneの「ローカルネットワーク」許可画面は、アプリが自分から送らないと出ないため（待つだけの鬼にも必要）
@@ -795,13 +814,6 @@ namespace InvisibleMaze
             StopBuzzer();
         }
 
-        /// <summary>画面1 → 画面2：2人とも迷路を置き、つながっていれば「次へ」を押せる</summary>
-        bool CanGoPositioning => anchored && mazeRoot != null && (allowSoloStart || (remoteAnchored && net.Connected));
-
-        /// <summary>画面2 → スタート：2人とも自分のスタート地点に着いていれば「スタート」を押せる</summary>
-        bool CanHostStart => CanGoPositioning &&
-                             (allowSoloStart || (AtStartSpot(PlayerLocalXZ(), oni: true) && AtStartSpot(remotePos, oni: false)));
-
         void HostGoPositioning()
         {
             if (!CanGoPositioning || phase != Phase.Lobby) return;
@@ -813,46 +825,49 @@ namespace InvisibleMaze
             if (phase == Phase.Positioning) phase = Phase.Lobby;
         }
 
-        // ---- スタート位置：鬼と逃げる役は、迷路の対角の角からスタートする ----
-        // 鬼＝右手前の角（スタートマーカーから見て右・手前）、逃げる役＝左奥の角
+        // ---- スタート位置（番号ごと。決め方は InvisibleMazeGame.Net.cs の StartCellFor） ----
 
-        Vector2Int StartCellFor(bool oni) =>
-            oni ? new Vector2Int(layout.cells - 1, 0) : new Vector2Int(0, layout.cells - 1);
-
-        static string StartCornerName(bool oni) => oni ? "右手前の角" : "左奥の角";
         static string StartColorName(bool oni) => oni ? "赤" : "緑";
 
-        bool InStartCell(Vector2 p, bool oni)
+        bool InStartCell(Vector2 p, int id)
         {
-            if (layout == null) return false;
-            var c = layout.CellCenter(StartCellFor(oni));
+            if (layout == null || id < 0) return false;
+            var c = layout.CellCenter(StartCellFor(id));
             float half = layout.cellSize * 0.5f;
             return Mathf.Abs(p.x - c.x) <= half && Mathf.Abs(p.y - c.y) <= half;
         }
 
-        /// <summary>スタート地点（自分の角のマス）にいて、かつスタートマーカー（迷路の原点）から規定の距離以上離れているか</summary>
-        bool AtStartSpot(Vector2 p, bool oni) => InStartCell(p, oni) && p.magnitude >= RequiredStartDistance(oni);
+        /// <summary>スタート地点（自分のマス）にいて、かつスタートマーカー（迷路の原点）から規定の距離以上離れているか</summary>
+        bool AtStartSpot(Vector2 p, int id) => InStartCell(p, id) && p.magnitude >= RequiredStartDistance(id);
 
         /// <summary>
         /// スタートに必要な、スタートマーカーからの距離＝迷路の一辺の半分（m、小数点以下は切り上げ）。
         /// 例：5m → 3m、6m → 3m、7m → 4m。
-        /// ただし小さい迷路で角のマスがそれより近いときは、角のマスで条件を満たせるよう短くする。
+        /// ただし小さい迷路でスタートのマスがそれより近いときは、そのマスで条件を満たせるよう短くする。
         /// </summary>
         float BaseStartDistance => Mathf.Ceil(mazeSize * 0.5f);
 
-        float RequiredStartDistance(bool oni)
+        float RequiredStartDistance(int id)
         {
-            if (layout == null) return BaseStartDistance;
-            float corner = layout.CellCenter(StartCellFor(oni)).magnitude - layout.cellSize * 0.3f;
-            return Mathf.Max(0f, Mathf.Min(BaseStartDistance, corner));
+            if (layout == null || id < 0) return BaseStartDistance;
+            float spot = layout.CellCenter(StartCellFor(id)).magnitude - layout.cellSize * 0.3f;
+            return Mathf.Max(0f, Mathf.Min(BaseStartDistance, spot));
         }
 
-        string StartSpotText(Vector2 p, bool oni)
+        string StartSpotText(Vector2 p, int id)
         {
-            if (AtStartSpot(p, oni)) return "OK";
-            if (InStartCell(p, oni)) return $"マーカーから{RequiredStartDistance(oni):0.0}m以上離れて";
-            return $"{StartColorName(oni)}の丸へ（{StartCornerName(oni)}）";
+            if (AtStartSpot(p, id)) return "OK";
+            if (InStartCell(p, id)) return $"マーカーから{RequiredStartDistance(id):0.0}m以上離れて";
+            return $"{StartColorName(IsOniId(id))}の丸へ（{StartPlaceName(id)}）";
         }
+
+        // 古い画面（legacyGui、2人用）向け：鬼＝0番、逃げる役＝1番として扱う
+        Vector2Int StartCellFor(bool oni) => StartCellFor(oni ? 0 : 1);
+        bool AtStartSpot(Vector2 p, bool oni) => AtStartSpot(p, oni ? 0 : 1);
+        bool InStartCell(Vector2 p, bool oni) => InStartCell(p, oni ? 0 : 1);
+        float RequiredStartDistance(bool oni) => RequiredStartDistance(oni ? 0 : 1);
+        string StartSpotText(Vector2 p, bool oni) => StartSpotText(p, oni ? 0 : 1);
+        string StartCornerName(bool oni) => StartPlaceName(oni ? 0 : 1);
 
         void HostStart()
         {
@@ -862,110 +877,7 @@ namespace InvisibleMaze
         }
 
         // ================================================================
-        // 通信
-        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-
-        void SendState()
-        {
-            if (net == null) return;
-            var p = mazeRoot != null ? PlayerLocalXZ() : Vector2.zero;
-            float yaw = mazeRoot != null ? PlayerYaw() : 0f;
-            var sb = new StringBuilder();
-            sb.Append("IM2|").Append(IsHost ? "O" : "R")
-              .Append('|').Append(anchored && mazeRoot != null ? 1 : 0)
-              .Append('|').Append(p.x.ToString("F3", Inv))
-              .Append('|').Append(p.y.ToString("F3", Inv))
-              .Append('|').Append(yaw.ToString("F1", Inv))
-              .Append('|').Append(IsHost ? mazeSeed : 0)
-              .Append('|').Append(round)
-              .Append('|').Append((int)phase)
-              .Append('|').Append(timeLeft.ToString("F2", Inv))
-              .Append('|');
-            foreach (var e in edits)
-            {
-                sb.Append(e.id).Append(',').Append(e.edge.horizontal ? 1 : 0).Append(',')
-                  .Append(e.edge.x).Append(',').Append(e.edge.z).Append(',')
-                  .Append(e.present ? 1 : 0).Append(',').Append(e.t.ToString("F2", Inv)).Append(';');
-            }
-            // 迷路の設定（鬼が決めて、逃げる役が合わせる）
-            sb.Append('|').Append(mazeSize.ToString("F1", Inv))
-              .Append('|').Append(cells)
-              .Append('|').Append(timeLimit.ToString("F0", Inv));
-            // アイテム：煙幕の番号／自分が置いた罠／自分が踏んだ相手の罠
-            sb.Append('|').Append(smokeSeqSent).Append('|');
-            foreach (var tr in myTraps)
-                sb.Append(tr.id).Append(',').Append(tr.pos.x.ToString("F2", Inv)).Append(',').Append(tr.pos.y.ToString("F2", Inv)).Append(';');
-            sb.Append('|').Append(string.Join(";", trapsITriggered));
-            net.Send(sb.ToString());
-        }
-
-        void ReceivePackets()
-        {
-            if (net == null) return;
-            foreach (var msg in net.Receive())
-            {
-                var f = msg.Split('|');
-                if (f.Length < 11 || f[0] != "IM2") continue;
-                bool fromHost = f[1] == "O";
-                if (fromHost == IsHost) continue; // 同じ役どうしはつながない
-
-                remoteAnchored = f[2] == "1";
-                remotePos = new Vector2(ParseF(f[3]), ParseF(f[4]));
-                remoteYaw = ParseF(f[5]);
-                int pktRound = int.Parse(f[7], Inv);
-
-                if (!IsHost)
-                {
-                    // 逃げる役：迷路・ラウンド・フェーズ・残り時間は鬼に合わせる
-                    if (pktRound != round)
-                    {
-                        round = pktRound;
-                        ResetRoundLocal();
-                    }
-                    mazeSeed = int.Parse(f[6], Inv);
-                    if (f.Length >= 14)
-                    {
-                        // 迷路の大きさ・マス数・制限時間も鬼の設定に合わせる（自分の保存済みの設定は変えない）
-                        mazeSize = Mathf.Clamp(ParseF(f[11]), MinMazeSize, MaxMazeSize);
-                        cells = Mathf.Clamp(int.TryParse(f[12], NumberStyles.Integer, Inv, out var c) ? c : cells, MinCells, MaxCells);
-                        timeLimit = Mathf.Clamp(ParseF(f[13]), MinTimeLimit, MaxTimeLimit);
-                    }
-                    var newPhase = (Phase)int.Parse(f[8], Inv);
-                    if (newPhase != phase && (newPhase == Phase.OniWin || newPhase == Phase.RunnerWin)) EndRoundLocal();
-                    phase = newPhase;
-                    timeLeft = ParseF(f[9]);
-                }
-
-                if (pktRound == round)
-                {
-                    MergeEdits(f[10]);
-                    if (f.Length >= 17) ReceiveItemEffects(f[14], f[15], f[16]);
-                }
-            }
-        }
-
-        void ReceiveItemEffects(string smokeSeq, string trapList, string triggered)
-        {
-            // 煙幕：相手の番号が増えたら、自分の画面に煙を出す
-            if (int.TryParse(smokeSeq, NumberStyles.Integer, Inv, out var seq) && seq > lastSmokeSeqRecv)
-            {
-                lastSmokeSeqRecv = seq;
-                if (phase == Phase.Playing) { smokedUntil = Time.time + smokeDuration; ShowToast("煙幕を投げられた！"); }
-            }
-            // 相手が置いた罠（自分には見えない）
-            remoteTraps.Clear();
-            if (!string.IsNullOrEmpty(trapList))
-                foreach (var item in trapList.Split(';'))
-                {
-                    var q = item.Split(',');
-                    if (q.Length < 3) continue;
-                    remoteTraps.Add(new Trap { id = q[0], pos = new Vector2(ParseF(q[1]), ParseF(q[2])) });
-                }
-            // 相手が踏んだ、自分の罠
-            if (!string.IsNullOrEmpty(triggered))
-                foreach (var id in triggered.Split(';'))
-                    if (trapObjects.ContainsKey(id)) { RemoveMyTrap(id); ShowToast("相手が罠にかかった！"); }
-        }
+        // 通信（2〜4人）は InvisibleMazeGame.Net.cs
 
         void MergeEdits(string s)
         {
@@ -984,7 +896,6 @@ namespace InvisibleMaze
             }
         }
 
-        static float ParseF(string s) => float.TryParse(s, NumberStyles.Float, Inv, out var v) ? v : 0f;
 
         // ================================================================
         // 迷路の生成・配置
@@ -1021,6 +932,8 @@ namespace InvisibleMaze
         void BuildMazeObjects()
         {
             if (mazeRoot != null) Destroy(mazeRoot.gameObject);
+            ForgetOtherVisuals(); // アバターなどは迷路の下にあるので一緒に消える。次のフレームで作り直す
+            startSpots.Clear();
             mazeRoot = new GameObject("MazeRoot").transform;
             wallsRoot = new GameObject("Walls").transform;
             wallsRoot.SetParent(mazeRoot, false);
@@ -1033,19 +946,17 @@ namespace InvisibleMaze
                 new Vector3(W + 1f, 0.02f, W + 1.5f));
 
             myIcon = CreateIcon("Me", meMat);
-            remoteIcon = CreateIcon("Remote", IsHost ? runnerMat : oniMat);
 
-            CreateRemoteAvatar();
             if (IsPlacer) CreatePlacerGrid();
 
-            // スタート地点の目印（待機中だけARで見える床の丸）：鬼＝赤、逃げる役＝緑
+            // スタート地点の目印（待機中だけARで見える床の丸）：鬼＝朱、逃げる役＝緑。人数分
             float spot = layout.cellSize * 0.7f;
-            var co = layout.CellCenter(StartCellFor(true));
-            var cr = layout.CellCenter(StartCellFor(false));
-            startSpotOni = AddBlock(mazeRoot, "StartSpot_Oni", PrimitiveType.Cylinder, mazeLayer, oniMat,
-                new Vector3(co.x, 0.01f, co.y), new Vector3(spot, 0.01f, spot)).GetComponent<Renderer>();
-            startSpotRunner = AddBlock(mazeRoot, "StartSpot_Runner", PrimitiveType.Cylinder, mazeLayer, runnerMat,
-                new Vector3(cr.x, 0.01f, cr.y), new Vector3(spot, 0.01f, spot)).GetComponent<Renderer>();
+            foreach (int id in AllIds)
+            {
+                var c = layout.CellCenter(StartCellFor(id));
+                startSpots.Add(AddBlock(mazeRoot, "StartSpot_" + id, PrimitiveType.Cylinder, mazeLayer, IsOniId(id) ? oniMat : runnerMat,
+                    new Vector3(c.x, 0.01f, c.y), new Vector3(spot, 0.01f, spot)).GetComponent<Renderer>());
+            }
 
             // アイテムを使う場所の目印（ARで見える）
             var bar = AddBlock(mazeRoot, "ItemPreview", PrimitiveType.Cube, mazeLayer, hammerPreviewMat, Vector3.zero, Vector3.one);
@@ -1160,30 +1071,6 @@ namespace InvisibleMaze
                 : layout.CellCenter(returnCell);
 
         // ================================================================
-        // 相手のアバター（ARで見える人型。迷路の壁の向こうにいると壁に隠れて見えない）
-        Transform remoteAvatar;
-
-        void CreateRemoteAvatar()
-        {
-            remoteAvatar = new GameObject("RemoteAvatar").transform;
-            remoteAvatar.SetParent(mazeRoot, false);
-            var mat = IsHost ? runnerMat : oniMat;
-            AddBlock(remoteAvatar, "Body", PrimitiveType.Capsule, mazeLayer, mat, new Vector3(0, 0.75f, 0), new Vector3(0.38f, 0.65f, 0.38f));
-            AddBlock(remoteAvatar, "Head", PrimitiveType.Sphere, mazeLayer, mat, new Vector3(0, 1.58f, 0), Vector3.one * 0.28f);
-            AddBlock(remoteAvatar, "Nose", PrimitiveType.Cube, mazeLayer, mat, new Vector3(0, 1.58f, 0.16f), new Vector3(0.08f, 0.08f, 0.1f));
-            remoteAvatar.gameObject.SetActive(false);
-        }
-
-        void UpdateRemoteAvatar()
-        {
-            if (remoteAvatar == null) return;
-            bool show = !IsDemo && net != null && net.Connected && remoteAnchored;
-            remoteAvatar.gameObject.SetActive(show);
-            if (!show) return;
-            remoteAvatar.localPosition = new Vector3(remotePosSmooth.x, 0f, remotePosSmooth.y);
-            remoteAvatar.localRotation = Quaternion.Euler(0f, remoteYaw, 0f);
-        }
-
         void UpdateWallCheck()
         {
             bool nowInside = layout.IsInsideWall(PlayerLocalXZ(), playerRadius);
@@ -1256,8 +1143,8 @@ namespace InvisibleMaze
         {
             bool show = mazeRoot != null && (OverviewActive || Ended);
             overviewCam.enabled = show;
-            if (myIcon != null) myIcon.gameObject.SetActive(show);
-            if (remoteIcon != null) remoteIcon.gameObject.SetActive(show && net.Connected);
+            if (myIcon != null) myIcon.gameObject.SetActive(show && !meCaught);
+            if (mazeRoot != null) UpdateOtherVisuals(show); // 相手全員のアバターと俯瞰図の印
             if (!show) return;
 
             // 自分と相手の位置だけを描く（どの道が近いかはプレイヤー自身が考える）
@@ -1265,8 +1152,6 @@ namespace InvisibleMaze
             var me = PlayerLocalXZ();
             myIcon.localPosition = new Vector3(me.x, iconY, me.y);
             myIcon.localRotation = Quaternion.Euler(0, PlayerYaw(), 0);
-            remoteIcon.localPosition = new Vector3(remotePosSmooth.x, iconY, remotePosSmooth.y);
-            remoteIcon.localRotation = Quaternion.Euler(0, remoteYaw, 0);
 
             // 迷路の中心の真上から、迷路の奥が画面の上になるように見下ろす
             float W = layout.Width;
@@ -1444,7 +1329,8 @@ namespace InvisibleMaze
             {
                 ipInput = net.PeerAddress;
                 net.ClearPeer();
-                remoteAnchored = false;
+                ClearOthers();
+                myId = -1;
                 return;
             }
 
